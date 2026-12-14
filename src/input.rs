@@ -7,6 +7,7 @@
 //!    `capabilities/{abs,key}` decoding so controllers rejected or left unmapped by
 //!    `gilrs` / `evdev` on Linux (CachyOS, Arch, Ubuntu, SteamOS) work out of the box.
 
+use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 
@@ -115,8 +116,8 @@ impl Default for InputConfig {
     }
 }
 
-/// Tracks dynamically claimed Player 1 / Player 2 controllers so ghost sensor devices
-/// (e.g. Linux DualSense Motion Sensors / Touchpad) never block the real controller.
+/// Tracks dynamically claimed Player 1 / Player 2 controllers and per-axis arming state
+/// so ghost sensors or uninitialized HID axes (pegged at -1.0 on startup) never stick Left.
 #[derive(Resource, Default, Debug)]
 pub struct ActiveGamepads {
     pub p1: Option<Entity>,
@@ -124,6 +125,8 @@ pub struct ActiveGamepads {
     pub joy_p1: Option<usize>,
     pub joy_p2: Option<usize>,
     pub detected_count: usize,
+    pub stick_armed: HashMap<Entity, (bool, bool)>,
+    pub last_logged_pads: [u8; 2],
 }
 
 /// Edge-detector for Left Analog Stick and Linux `joydev` menu navigation.
@@ -135,16 +138,67 @@ pub struct MenuStickState {
     pub prev_joy_pause: bool,
 }
 
-/// Returns true when a Linux/OS input entity is a non-gameplay sensor or touchpad rather
-/// than an actual controller.
+/// Returns true when a Linux/OS input entity is a non-gameplay sensor, touchpad, mouse,
+/// keyboard, or tablet rather than an actual controller.
 pub fn is_sensor_device(name: Option<&str>) -> bool {
     let Some(raw) = name else { return false };
     let lower = raw.to_ascii_lowercase();
-    lower.contains("motion sensor")
+    if lower.contains("motion sensor")
         || lower.contains("touchpad")
+        || lower.contains("touchscreen")
         || lower.contains("accelerometer")
         || lower.contains("gyroscope")
+        || lower.contains("gyro")
         || lower.contains("imu")
+        || lower.contains("trackpad")
+        || lower.contains("consumer control")
+        || lower.contains("stylus")
+        || lower.contains("tablet")
+    {
+        return true;
+    }
+    let looks_like_pad = lower.contains("controller")
+        || lower.contains("gamepad")
+        || lower.contains("joystick")
+        || lower.contains("xbox")
+        || lower.contains("x-box")
+        || lower.contains("playstation")
+        || lower.contains("dualsense")
+        || lower.contains("dualshock")
+        || lower.contains("8bitdo")
+        || lower.contains("nintendo")
+        || lower.contains("switch")
+        || lower.contains("sega")
+        || lower.contains("genesis")
+        || lower.contains("mega drive")
+        || lower.contains("saturn")
+        || lower.contains("gamesir")
+        || lower.contains("hori")
+        || lower.contains("pad");
+    !looks_like_pad && (lower.contains("mouse") || lower.contains("keyboard"))
+}
+
+/// Snaps a 2D analog stick vector (`sy_up_positive`: +1.0 = Up, -1.0 = Down) into pure
+/// 4-way cardinal Mega Drive directions. Mean Bean Machine's soft-drop (`Pair::down_only`)
+/// ignores Down whenever Left or Right is held simultaneously, so 4-way snapping ensures
+/// pushing Down on an analog stick works reliably without diagonal cancellation.
+pub fn stick_to_4way_bits(sx: f32, sy_up_positive: f32, dz: f32) -> u8 {
+    let ax = sx.abs();
+    let ay = sy_up_positive.abs();
+    if ax <= dz && ay <= dz {
+        return 0;
+    }
+    if ax >= ay {
+        if sx < 0.0 {
+            pad::LEFT
+        } else {
+            pad::RIGHT
+        }
+    } else if sy_up_positive > 0.0 {
+        pad::UP
+    } else {
+        pad::DOWN
+    }
 }
 
 /// Decoded kernel `joydev` axis and button indices derived from
@@ -188,6 +242,16 @@ fn bitmap_has_bit(words_lsb: &[u64], word_bits: usize, bit: usize) -> bool {
     let w = bit / word_bits;
     let b = bit % word_bits;
     words_lsb.get(w).is_some_and(|&word| (word & (1u64 << b)) != 0)
+}
+
+/// Returns true when a Linux sysfs `capabilities/key` bitmap advertises at least one
+/// gamepad (`BTN_GAMEPAD` 0x130..0x13F), joystick (`BTN_JOYSTICK` 0x120..0x12F), or
+/// digital D-pad (`BTN_DPAD_*` 0x220..0x223) button — filtering out sensors/mice/tablets.
+pub fn has_gamepad_key_caps(key_text: &str, word_bits: usize) -> bool {
+    let words = parse_sysfs_bitmap(key_text);
+    (0x120..=0x13Fusize)
+        .chain(0x220..=0x223usize)
+        .any(|code| bitmap_has_bit(&words, word_bits, code))
 }
 
 /// Replicates Linux `drivers/input/joydev.c` axis/button numbering from sysfs capability
@@ -236,14 +300,11 @@ pub fn build_joy_mapping(
                 idx = idx.saturating_add(1);
             }
         }
-    }
-    if map.abs_x.is_none() && map.abs_y.is_none() {
+    } else {
         map.abs_x = Some(0);
         map.abs_y = Some(1);
-        if map.hat_x.is_none() && map.hat_y.is_none() {
-            map.hat_x = Some(6);
-            map.hat_y = Some(7);
-        }
+        map.hat_x = Some(6);
+        map.hat_y = Some(7);
     }
 
     if let Some(key) = key_text {
@@ -303,6 +364,51 @@ pub fn build_joy_mapping(
     map
 }
 
+/// Applies a single Linux `joydev` 8-byte event into button/axis buffers while safely
+/// neutralizing `JS_EVENT_INIT` values. Many Linux HID drivers report `absinfo.value = 0`
+/// on unsigned `0..255` axes before first touch, which `joydev` scales to `-32767` (Left);
+/// ignoring init values and disarming pegged-at-init axes until they visit center prevents
+/// stuck-left drift and broken soft-drop.
+pub fn apply_joy_event(
+    buttons: &mut [bool; 32],
+    axes: &mut [i16; 16],
+    axis_armed: &mut [bool; 16],
+    ev_type: u8,
+    is_init: bool,
+    number: usize,
+    value: i16,
+) -> bool {
+    match ev_type {
+        0x01 if number < buttons.len() => {
+            if !is_init {
+                buttons[number] = value != 0;
+            }
+            !is_init
+        }
+        0x02 if number < axes.len() => {
+            if is_init {
+                // Keep neutral (0) at open; disarm any axis that opens pegged off-center
+                // (e.g. uninitialized 0..255 HID stick or resting trigger at -32767/-32768).
+                if value.unsigned_abs() > 8_000 {
+                    axis_armed[number] = false;
+                }
+                false
+            } else {
+                if !axis_armed[number] {
+                    if value.unsigned_abs() < 6_000 {
+                        axis_armed[number] = true;
+                        axes[number] = value;
+                    }
+                    return false;
+                }
+                axes[number] = value;
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 struct JoySlot {
@@ -310,6 +416,7 @@ struct JoySlot {
     mapping: JoyMapping,
     buttons: [bool; 32],
     axes: [i16; 16],
+    axis_armed: [bool; 16],
 }
 
 #[cfg(target_os = "linux")]
@@ -319,7 +426,15 @@ impl JoySlot {
     }
 
     fn axis(&self, idx: Option<u8>) -> i16 {
-        idx.and_then(|i| self.axes.get(i as usize).copied()).unwrap_or(0)
+        idx.and_then(|i| {
+            let n = i as usize;
+            if self.axis_armed.get(n).copied().unwrap_or(false) {
+                self.axes.get(n).copied()
+            } else {
+                Some(0)
+            }
+        })
+        .unwrap_or(0)
     }
 
     fn button_pressed(&self, btn: GamepadButton) -> bool {
@@ -349,34 +464,28 @@ impl JoySlot {
         let mut bits = 0u8;
         let map = cfg.custom_map;
 
+        let mut dpad = 0u8;
         if self.button_pressed(GamepadButton::DPadUp) {
-            bits |= pad::UP;
+            dpad |= pad::UP;
         }
         if self.button_pressed(GamepadButton::DPadDown) {
-            bits |= pad::DOWN;
+            dpad |= pad::DOWN;
         }
         if self.button_pressed(GamepadButton::DPadLeft) {
-            bits |= pad::LEFT;
+            dpad |= pad::LEFT;
         }
         if self.button_pressed(GamepadButton::DPadRight) {
-            bits |= pad::RIGHT;
+            dpad |= pad::RIGHT;
         }
+        bits |= dpad;
 
-        if cfg.use_left_stick {
-            let thresh = (cfg.deadzone.clamp(0.10, 0.85) * 32767.0) as i16;
-            let sx = self.axis(self.mapping.abs_x);
-            let sy = self.axis(self.mapping.abs_y);
-            if sx < -thresh {
-                bits |= pad::LEFT;
-            } else if sx > thresh {
-                bits |= pad::RIGHT;
-            }
-            // Linux joydev Y-axis: negative = UP, positive = DOWN
-            if sy < -thresh {
-                bits |= pad::UP;
-            } else if sy > thresh {
-                bits |= pad::DOWN;
-            }
+        // D-pad takes priority over left stick; left stick snaps 4-way so Down soft-drop works.
+        if dpad == 0 && cfg.use_left_stick {
+            let dz = cfg.deadzone.clamp(0.10, 0.85);
+            let sx = self.axis(self.mapping.abs_x) as f32 / 32767.0;
+            // Linux joydev Y-axis: negative = UP, positive = DOWN -> negate for +Y=Up.
+            let sy_up = -(self.axis(self.mapping.abs_y) as f32 / 32767.0);
+            bits |= stick_to_4way_bits(sx, sy_up, dz);
         }
 
         if self.button_pressed(map.a) {
@@ -396,20 +505,25 @@ impl JoySlot {
 
     fn menu_mask(&self, cfg: &InputConfig) -> u16 {
         let mut mask = 0u16;
-        let thresh = (cfg.deadzone.clamp(0.20, 0.85) * 32767.0) as i16;
-        let sx = if cfg.use_left_stick { self.axis(self.mapping.abs_x) } else { 0 };
-        let sy = if cfg.use_left_stick { self.axis(self.mapping.abs_y) } else { 0 };
+        let dz = cfg.deadzone.clamp(0.20, 0.85);
+        let stick_bits = if cfg.use_left_stick {
+            let sx = self.axis(self.mapping.abs_x) as f32 / 32767.0;
+            let sy_up = -(self.axis(self.mapping.abs_y) as f32 / 32767.0);
+            stick_to_4way_bits(sx, sy_up, dz)
+        } else {
+            0
+        };
 
-        if self.button_pressed(GamepadButton::DPadUp) || sy < -thresh {
+        if self.button_pressed(GamepadButton::DPadUp) || (stick_bits & pad::UP) != 0 {
             mask |= 1 << 0;
         }
-        if self.button_pressed(GamepadButton::DPadDown) || sy > thresh {
+        if self.button_pressed(GamepadButton::DPadDown) || (stick_bits & pad::DOWN) != 0 {
             mask |= 1 << 1;
         }
-        if self.button_pressed(GamepadButton::DPadLeft) || sx < -thresh {
+        if self.button_pressed(GamepadButton::DPadLeft) || (stick_bits & pad::LEFT) != 0 {
             mask |= 1 << 2;
         }
-        if self.button_pressed(GamepadButton::DPadRight) || sx > thresh {
+        if self.button_pressed(GamepadButton::DPadRight) || (stick_bits & pad::RIGHT) != 0 {
             mask |= 1 << 3;
         }
         if self.button_pressed(GamepadButton::South) || self.button_pressed(GamepadButton::Start) {
@@ -562,7 +676,7 @@ fn linux_joydev_scanner(slots: Arc<Mutex<Vec<Option<JoySlot>>>>) {
                 .unwrap_or_else(|_| format!("Linux Joystick {idx}"));
             if is_sensor_device(Some(&name)) {
                 if verbose {
-                    eprintln!("[controller/js] ignoring sensor device: {name} ({dev_path})");
+                    eprintln!("[controller/js] ignoring sensor/non-pad device: {name} ({dev_path})");
                 }
                 continue;
             }
@@ -573,8 +687,34 @@ fn linux_joydev_scanner(slots: Arc<Mutex<Vec<Option<JoySlot>>>>) {
             let key_caps =
                 std::fs::read_to_string(format!("/sys/class/input/js{idx}/device/capabilities/key"))
                     .ok();
+            if let Some(ref key_str) = key_caps
+                && !has_gamepad_key_caps(key_str, word_bits)
+            {
+                if verbose {
+                    eprintln!(
+                        "[controller/js] ignoring {dev_path} ({name}): no gamepad/joystick buttons in sysfs"
+                    );
+                }
+                continue;
+            }
+
             let mapping = build_joy_mapping(&name, abs_caps.as_deref(), key_caps.as_deref(), word_bits);
             eprintln!("[controller/js] connected {dev_path}: {name}");
+            if verbose {
+                eprintln!(
+                    "[controller/js{idx}] map: abs_x={:?} abs_y={:?} hat_x={:?} hat_y={:?} south={:?} east={:?} west={:?} north={:?} start={:?} select={:?}",
+                    mapping.abs_x,
+                    mapping.abs_y,
+                    mapping.hat_x,
+                    mapping.hat_y,
+                    mapping.btn_south,
+                    mapping.btn_east,
+                    mapping.btn_west,
+                    mapping.btn_north,
+                    mapping.btn_start,
+                    mapping.btn_select
+                );
+            }
 
             if let Ok(mut guard) = slots.lock() {
                 guard[idx] = Some(JoySlot {
@@ -582,6 +722,7 @@ fn linux_joydev_scanner(slots: Arc<Mutex<Vec<Option<JoySlot>>>>) {
                     mapping,
                     buttons: [false; 32],
                     axes: [0; 16],
+                    axis_armed: [true; 16],
                 });
             }
 
@@ -599,20 +740,34 @@ fn linux_joydev_scanner(slots: Arc<Mutex<Vec<Option<JoySlot>>>>) {
                         if let Ok(mut guard) = reader_slots.lock()
                             && let Some(slot) = guard[idx].as_mut()
                         {
-                            match ev_type {
-                                0x01 if number < slot.buttons.len() => {
-                                    slot.buttons[number] = value != 0;
-                                    if verbose && !is_init && value != 0 {
-                                        eprintln!("[input/js{idx}] {dev_label}: button {number} pressed");
-                                    }
+                            let was_armed = slot.axis_armed.get(number).copied().unwrap_or(true);
+                            let active_ev = apply_joy_event(
+                                &mut slot.buttons,
+                                &mut slot.axes,
+                                &mut slot.axis_armed,
+                                ev_type,
+                                is_init,
+                                number,
+                                value,
+                            );
+                            if verbose {
+                                if is_init && ev_type == 0x02 && value.unsigned_abs() > 8_000 {
+                                    eprintln!(
+                                        "[input/js{idx}] {dev_label}: init axis {number}={value} (disarmed until centered)"
+                                    );
+                                } else if !is_init
+                                    && ev_type == 0x02
+                                    && !was_armed
+                                    && slot.axis_armed.get(number).copied().unwrap_or(false)
+                                {
+                                    eprintln!(
+                                        "[input/js{idx}] {dev_label}: axis {number} centered ({value}), now armed"
+                                    );
+                                } else if active_ev && ev_type == 0x01 && value != 0 {
+                                    eprintln!("[input/js{idx}] {dev_label}: button {number} pressed");
+                                } else if active_ev && ev_type == 0x02 && value.unsigned_abs() > 16_000 {
+                                    eprintln!("[input/js{idx}] {dev_label}: axis {number}={value}");
                                 }
-                                0x02 if number < slot.axes.len() => {
-                                    slot.axes[number] = value;
-                                    if verbose && !is_init && value.abs() > 16_000 {
-                                        eprintln!("[input/js{idx}] {dev_label}: axis {number}={value}");
-                                    }
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -650,6 +805,7 @@ pub fn log_connected_gamepads(
         .collect();
 
     active.detected_count = real_pads.len().max(joydev.device_count());
+    active.stick_armed.retain(|e, _| real_pads.contains(e));
     if let Some(p1) = active.p1
         && !real_pads.contains(&p1)
     {
@@ -680,37 +836,33 @@ fn keyboard_bits(keys: &ButtonInput<KeyCode>, map: &[(KeyCode, u8)]) -> u8 {
     map.iter().filter(|(k, _)| keys.pressed(*k)).fold(0, |acc, (_, b)| acc | b)
 }
 
-/// Converts a single Bevy 0.19 `Gamepad` component into the 8-bit Mega Drive pad bitmask.
-pub fn gamepad_bits(gp: &Gamepad, cfg: &InputConfig) -> u8 {
+/// Converts a single Bevy 0.19 `Gamepad` component into the 8-bit Mega Drive pad bitmask,
+/// respecting per-axis arming state so uninitialized axes never stick Left.
+pub fn gamepad_bits_armed(gp: &Gamepad, cfg: &InputConfig, armed: (bool, bool)) -> u8 {
     let mut bits = 0u8;
     let map = cfg.custom_map;
 
+    let mut dpad = 0u8;
     if gp.pressed(GamepadButton::DPadUp) {
-        bits |= pad::UP;
+        dpad |= pad::UP;
     }
     if gp.pressed(GamepadButton::DPadDown) {
-        bits |= pad::DOWN;
+        dpad |= pad::DOWN;
     }
     if gp.pressed(GamepadButton::DPadLeft) {
-        bits |= pad::LEFT;
+        dpad |= pad::LEFT;
     }
     if gp.pressed(GamepadButton::DPadRight) {
-        bits |= pad::RIGHT;
+        dpad |= pad::RIGHT;
     }
+    bits |= dpad;
 
-    if cfg.use_left_stick {
+    if dpad == 0 && cfg.use_left_stick {
         let dz = cfg.deadzone.clamp(0.10, 0.85);
         let stick = gp.left_stick();
-        if stick.x < -dz {
-            bits |= pad::LEFT;
-        } else if stick.x > dz {
-            bits |= pad::RIGHT;
-        }
-        if stick.y > dz {
-            bits |= pad::UP;
-        } else if stick.y < -dz {
-            bits |= pad::DOWN;
-        }
+        let sx = if armed.0 { stick.x } else { 0.0 };
+        let sy = if armed.1 { stick.y } else { 0.0 };
+        bits |= stick_to_4way_bits(sx, sy, dz);
     }
 
     if gp.pressed(map.a) {
@@ -728,6 +880,11 @@ pub fn gamepad_bits(gp: &Gamepad, cfg: &InputConfig) -> u8 {
     bits
 }
 
+/// Converts a single Bevy 0.19 `Gamepad` component into the 8-bit Mega Drive pad bitmask.
+pub fn gamepad_bits(gp: &Gamepad, cfg: &InputConfig) -> u8 {
+    gamepad_bits_armed(gp, cfg, (true, true))
+}
+
 /// Reads both Player 1 and Player 2 Mega Drive pads from keyboard + Bevy Gamepads +
 /// Linux `/dev/input/js*` fallback.
 pub fn read_pads(
@@ -737,17 +894,27 @@ pub fn read_pads(
     cfg: &InputConfig,
     active: &mut ActiveGamepads,
 ) -> [u8; 2] {
-    let mut pads = [
+    let kb_pads = [
         keyboard_bits(keys, &P1_KEYS),
         keyboard_bits(keys, &P2_KEYS),
     ];
+    let mut bevy_pads = [0u8; 2];
+    let dz = cfg.deadzone.clamp(0.10, 0.85);
 
     let mut real: Vec<(Entity, u8)> = Vec::new();
     for (entity, gp, name) in gamepads.iter() {
         if is_sensor_device(name.map(Name::as_str)) {
             continue;
         }
-        let bits = gamepad_bits(gp, cfg);
+        let stick = gp.left_stick();
+        let armed = active.stick_armed.entry(entity).or_insert((false, false));
+        if !armed.0 && stick.x.abs() < dz {
+            armed.0 = true;
+        }
+        if !armed.1 && stick.y.abs() < dz {
+            armed.1 = true;
+        }
+        let bits = gamepad_bits_armed(gp, cfg, *armed);
         if bits != 0 {
             if active.p1.is_none() {
                 active.p1 = Some(entity);
@@ -760,17 +927,26 @@ pub fn read_pads(
 
     for (entity, bits) in &real {
         if active.p1 == Some(*entity) {
-            pads[0] |= *bits;
+            bevy_pads[0] |= *bits;
         } else if active.p2 == Some(*entity) {
-            pads[1] |= *bits;
+            bevy_pads[1] |= *bits;
         } else if active.p1.is_none() {
-            pads[0] |= *bits;
+            bevy_pads[0] |= *bits;
         }
     }
 
     let joy_pads = joydev.read_pad_bits(cfg, active);
-    pads[0] |= joy_pads[0];
-    pads[1] |= joy_pads[1];
+    let pads = [
+        kb_pads[0] | bevy_pads[0] | joy_pads[0],
+        kb_pads[1] | bevy_pads[1] | joy_pads[1],
+    ];
+    if std::env::var_os("MBM_INPUT_LOG").is_some() && pads != active.last_logged_pads {
+        active.last_logged_pads = pads;
+        eprintln!(
+            "[input/pads] p1=0x{:02x} (kb=0x{:02x} bevy=0x{:02x} js=0x{:02x}) p2=0x{:02x}",
+            pads[0], kb_pads[0], bevy_pads[0], joy_pads[0], pads[1]
+        );
+    }
     pads
 }
 
@@ -1080,5 +1256,41 @@ mod tests {
         assert_eq!(map.btn_select, Some(6));
         assert_eq!(map.btn_start, Some(7));
         assert_eq!(map.btn_mode, Some(8));
+        assert!(has_gamepad_key_caps(&key_text, 64));
+        assert!(!has_gamepad_key_caps("0 0 0 0 0", 64));
+    }
+
+    #[test]
+    fn stick_4way_snapping_keeps_down_pure_for_soft_drop() {
+        // Slightly off-center Down press must emit pure pad::DOWN so Pair::down_only succeeds.
+        assert_eq!(stick_to_4way_bits(-0.35, -0.90, 0.25), pad::DOWN);
+        assert_eq!(stick_to_4way_bits(0.35, -0.90, 0.25), pad::DOWN);
+        assert_eq!(stick_to_4way_bits(-0.85, -0.20, 0.25), pad::LEFT);
+        assert_eq!(stick_to_4way_bits(0.85, 0.20, 0.25), pad::RIGHT);
+        assert_eq!(stick_to_4way_bits(0.10, 0.85, 0.25), pad::UP);
+        assert_eq!(stick_to_4way_bits(0.10, -0.10, 0.25), 0);
+    }
+
+    #[test]
+    fn joydev_init_pegged_axis_is_neutralized_until_centered() {
+        let mut buttons = [false; 32];
+        let mut axes = [0i16; 16];
+        let mut armed = [true; 16];
+
+        // Uninitialized 0..255 HID axis arrives as JS_EVENT_INIT (-32767) -> stays 0 & disarmed.
+        apply_joy_event(&mut buttons, &mut axes, &mut armed, 0x02, true, 0, -32767);
+        assert_eq!(axes[0], 0);
+        assert!(!armed[0]);
+
+        // Jitter while still pegged does not re-arm or push Left.
+        apply_joy_event(&mut buttons, &mut axes, &mut armed, 0x02, false, 0, -32760);
+        assert_eq!(axes[0], 0);
+        assert!(!armed[0]);
+
+        // Visiting neutral re-arms the axis, after which real Left presses work immediately.
+        apply_joy_event(&mut buttons, &mut axes, &mut armed, 0x02, false, 0, 0);
+        assert!(armed[0]);
+        apply_joy_event(&mut buttons, &mut axes, &mut armed, 0x02, false, 0, -32767);
+        assert_eq!(axes[0], -32767);
     }
 }
