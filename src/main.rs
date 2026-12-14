@@ -1,5 +1,6 @@
 //! Dr. Robotnik's Mean Bean Machine — Bevy front end: a window, keyboard/gamepad pads,
-//! dynamic resolution scaling, display modes, CRT scanlines, texture filtering, and sound.
+//! dynamic resolution scaling, monitor selection, display modes, CRT scanlines, texture
+//! filtering, ESC pause menu with save-and-resume, and sound.
 //!
 //! Run with a path to your US ROM (`bean-machine path/to/rom.bin`), set `MBM_ROM`, or run
 //! with neither and drop the file onto the window (its path is remembered for next time).
@@ -9,6 +10,7 @@
 //!
 //! Fork CLI options:
 //!   --display-mode MODE  `windowed`, `borderless`, or `exclusive`
+//!   --monitor TARGET     `primary`, `current`, or monitor number (`1`, `2`, ...)
 //!   --scale N            scale multiplier (`1`..`6`), or `auto` / `integer`
 //!   --aspect MODE        `square` (10:7), `4:3` (CRT DAR), or `stretch`
 //!   --filter MODE        `nearest` (sharp pixels) or `linear`
@@ -17,6 +19,7 @@
 //!   --pad-layout NAME    `modern`, `genesis`, or `shoulders`
 //!
 //! Fork runtime hotkeys:
+//!   ESC / Pad Select     open / close Pause Menu (Resume, Video Options, Save and Quit)
 //!   F2                   open / close in-game Video Output Options menu
 //!   F11 / Alt+Enter      cycle Display Mode (Windowed -> Borderless -> Exclusive)
 //!   F5                   cycle aspect ratio (Square -> CRT 4:3 -> Stretch)
@@ -26,38 +29,48 @@
 //!   [ / ]                step resolution scale multiplier down / up (1x..6x)
 //!   F9                   save raw 320x224 PPM capture
 //!
-//! `MBM_MUTE=1` silences audio. `MBM_CONSOLE=jp` / `eu` selects Japanese / European
-//! console region. `--host [PORT]`, `--join IP[:PORT]`, and `--delay FRAMES` start netplay.
+//! `MBM_MUTE=1` silences audio. `MBM_INPUT_LOG=1` logs live controller events to stderr.
+//! `MBM_CONSOLE=jp` / `eu` selects Japanese / European console region.
+//! `--host [PORT]`, `--join IP[:PORT]`, and `--delay FRAMES` start netplay.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use bean_machine::actors::Actor;
 use bean_machine::config;
 use bean_machine::game::{Game, Status};
 use bean_machine::input::{
-    GamepadLayout, InputConfig, gamepad_menu_inputs, gamepad_video_menu_inputs, read_pads,
+    ActiveGamepads, GamepadLayout, InputConfig, MenuStickState, gamepad_menu_inputs,
+    gamepad_pause_menu_inputs, gamepad_pause_pressed, gamepad_video_menu_inputs,
+    log_connected_gamepads, read_pads,
 };
 use bean_machine::locate::{self, Locate};
 use bean_machine::netmenu::{Action, Input, NetMenu, Screen};
 use bean_machine::netplay::{self, Session, State};
+use bean_machine::pausemenu::{
+    IN_GAME_MENU_BAR, IN_GAME_VIDEO_BAR, PauseMenu, PauseMenuAction, PauseMenuInput,
+    draw_in_game_menu_bar,
+};
 use bean_machine::rollback::{self, Rollback};
+use bean_machine::savegame::{self, InputRecorder};
 use bean_machine::sound::Cue;
 use bean_machine::video::{
-    AspectMode, DisplayMode, FilterMode, ScaleMode, ScanlineMode, ScanlineSprite, ScreenSprite,
-    VideoConfig, ViewportRect, build_scanline_image, sync_viewport, sync_window_mode,
-    video_hotkeys, window_to_vdp,
+    AspectMode, AvailableMonitors, DisplayMode, FilterMode, MonitorChoice, ScaleMode, ScanlineMode,
+    ScanlineSprite, ScreenSprite, VideoConfig, ViewportRect, build_scanline_image, sync_monitors,
+    sync_viewport, sync_window_mode, video_hotkeys, window_to_vdp,
 };
 use bean_machine::videomenu::{VideoMenu, VideoMenuAction, VideoMenuInput};
 use bean_machine::{render, rom};
 use bevy::asset::RenderAssetUsages;
 use bevy::audio::AddAudioSource;
+use bevy::ecs::system::SystemParam;
 use bevy::image::ImageSampler;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::window::FileDragAndDrop;
+use bevy::window::{FileDragAndDrop, MonitorSelection, WindowPosition};
 
 /// The random seed as the boot code leaves it (the game draws from it every frame, so
 /// what follows depends on when buttons are pressed, as on the console).
@@ -68,6 +81,8 @@ const TITLE: &str = "Dr. Robotnik's Mean Bean Machine";
 struct Front {
     /// The game on this machine (under the network menus, and again afterwards).
     game: Game,
+    /// Deterministic RLE input recorder used by Save and Quit.
+    recorder: InputRecorder,
     screen: Handle<Image>,
     /// Frames shown since the game reached something not ported yet.
     linger: u32,
@@ -76,8 +91,9 @@ struct Front {
     /// The menus opened this frame: the key that opened them isn't for them.
     menu_fresh: bool,
     net: Option<Online>,
-    /// Keys still held from the menus: the pads read nothing until they're let go.
-    mute: bool,
+    /// Brief mute window (<= 15 frames) after closing a menu so stale button holds don't leak,
+    /// without ever locking out a controller with analog stick drift.
+    mute_frames: u8,
     rom_hash: u64,
     port: u16,
     delay: u8,
@@ -111,6 +127,7 @@ struct Args {
     join: Option<String>,
     delay: Option<u8>,
     display_mode: Option<DisplayMode>,
+    monitor: Option<MonitorChoice>,
     scale_mode: Option<ScaleMode>,
     aspect_mode: Option<AspectMode>,
     filter_mode: Option<FilterMode>,
@@ -140,6 +157,19 @@ fn args() -> Result<Args, String> {
                     "borderless" => DisplayMode::Borderless,
                     "exclusive" | "fullscreen" => DisplayMode::Exclusive,
                     _ => return Err(format!("unknown --display-mode {v}")),
+                });
+            }
+            "--monitor" => {
+                let v = it.next().ok_or("--monitor needs primary, current, or a 1-based index")?;
+                out.monitor = Some(match v.as_str() {
+                    "primary" => MonitorChoice::Primary,
+                    "current" => MonitorChoice::Current,
+                    n => {
+                        let parsed = n
+                            .parse::<usize>()
+                            .map_err(|_| format!("unknown --monitor {v} (use primary, current, or 1, 2, ...)"))?;
+                        MonitorChoice::Index(parsed.saturating_sub(1))
+                    }
                 });
             }
             "--scale" => {
@@ -210,6 +240,9 @@ fn apply_cli_overrides(args: &Args, video: &mut VideoConfig, input: &mut InputCo
     if let Some(dm) = args.display_mode {
         video.display_mode = dm;
     }
+    if let Some(mon) = args.monitor {
+        video.monitor = mon;
+    }
     if let Some(m) = args.scale_mode {
         video.scale_mode = m;
         if let ScaleMode::Fixed(n) = m {
@@ -248,16 +281,45 @@ fn fail(e: impl std::fmt::Display) -> ! {
     std::process::exit(2);
 }
 
+/// True while the ROM is showing its Main Menu or Options screen.
+fn in_game_menu(game: &Game) -> bool {
+    game.engine
+        .slots
+        .iter()
+        .flatten()
+        .any(|a| matches!(a, Actor::MainMenu(_) | Actor::Options(_)))
+}
+
 /// Hosting or joining from the command line.
 #[derive(Resource)]
 struct Start(Option<Action>);
+
+/// Bundled read-only menu/video resources so Bevy systems stay well under the 16-parameter limit.
+#[derive(SystemParam)]
+struct MenuEnv<'w> {
+    viewport: Res<'w, ViewportRect>,
+    monitors: Res<'w, AvailableMonitors>,
+    video_cfg: Res<'w, VideoConfig>,
+    input_cfg: Res<'w, InputConfig>,
+    video_menu: Res<'w, VideoMenu>,
+}
 
 fn main() {
     let args = args().unwrap_or_else(|e| fail(e));
     let (mut video_cfg, mut input_cfg) = config::load();
     apply_cli_overrides(&args, &mut video_cfg, &mut input_cfg);
     let (init_w, init_h) = video_cfg.windowed_size();
-    let init_mode = video_cfg.display_mode.to_window_mode();
+    let init_mon = match video_cfg.monitor {
+        MonitorChoice::Primary => MonitorSelection::Primary,
+        MonitorChoice::Current => MonitorSelection::Current,
+        MonitorChoice::Index(idx) => MonitorSelection::Index(idx),
+    };
+    let init_mode = video_cfg.display_mode.to_window_mode(init_mon);
+    let init_pos = if video_cfg.monitor == MonitorChoice::Current {
+        WindowPosition::Automatic
+    } else {
+        WindowPosition::Centered(init_mon)
+    };
 
     // Without a ROM that works, the ROM screen comes up first.
     let path = rom_path(&args);
@@ -283,6 +345,7 @@ fn main() {
                 title: TITLE.into(),
                 resolution: (init_w, init_h).into(),
                 mode: init_mode,
+                position: init_pos,
                 resizable: true,
                 ..default()
             }),
@@ -292,7 +355,11 @@ fn main() {
         .insert_resource(Time::<Fixed>::from_hz(60.0))
         .insert_resource(video_cfg)
         .insert_resource(input_cfg)
+        .insert_resource(AvailableMonitors::default())
+        .insert_resource(ActiveGamepads::default())
+        .insert_resource(MenuStickState::default())
         .insert_resource(VideoMenu::new())
+        .insert_resource(PauseMenu::new())
         .insert_resource(ViewportRect::default())
         .insert_resource(Settings { port: args.host.unwrap_or(netplay::DEFAULT_PORT), delay: args.delay.unwrap_or(netplay::DEFAULT_DELAY) })
         .insert_resource(Start(start))
@@ -300,7 +367,19 @@ fn main() {
         .add_audio_source::<Speaker>()
         .add_systems(Startup, setup)
         .add_systems(FixedUpdate, step.run_if(resource_exists::<Front>))
-        .add_systems(Update, (video_hotkeys, video_menu_ui, sync_window_mode, sync_viewport).chain())
+        .add_systems(
+            Update,
+            (
+                sync_monitors,
+                log_connected_gamepads,
+                video_hotkeys,
+                pause_menu_ui,
+                video_menu_ui,
+                sync_window_mode,
+                sync_viewport,
+            )
+                .chain(),
+        )
         .add_systems(Update, (ui, show).chain().after(sync_viewport).run_if(resource_exists::<Front>))
         .add_systems(Update, find_rom.after(sync_viewport).run_if(resource_exists::<Finding>))
         .run();
@@ -321,6 +400,7 @@ fn setup(
     video: Res<VideoConfig>,
     viewport: Res<ViewportRect>,
     mut start: ResMut<Start>,
+    mut pause_menu: ResMut<PauseMenu>,
     finding: Option<Res<Finding>>,
 ) {
     let buffer = Arc::new(Mutex::new(VecDeque::new()));
@@ -360,7 +440,7 @@ fn setup(
     ));
     let output = Output { screen, buffer };
     if finding.is_none() {
-        commands.insert_resource(begin(&output, &settings, &mut start));
+        commands.insert_resource(begin(&output, &settings, &mut start, &mut pause_menu));
     }
     commands.insert_resource(output);
 }
@@ -374,17 +454,26 @@ struct Output {
 }
 
 /// The game, once the ROM is in (and hosting or joining, if the command line asked).
-fn begin(output: &Output, settings: &Settings, start: &mut Start) -> Front {
+fn begin(
+    output: &Output,
+    settings: &Settings,
+    start: &mut Start,
+    pause_menu: &mut PauseMenu,
+) -> Front {
+    let game = boot(BOOT_SEED).expect("starting the game");
+    let console = game.engine.console;
+    let rom_hash = netplay::hash(rom::get().unwrap());
     let mut front = Front {
-        game: boot(BOOT_SEED).expect("starting the game"),
+        game,
+        recorder: InputRecorder::new(BOOT_SEED, console),
         screen: output.screen.clone(),
         linger: 0,
         menu: NetMenu::new(),
         menu_open: false,
         menu_fresh: false,
         net: None,
-        mute: false,
-        rom_hash: netplay::hash(rom::get().unwrap()),
+        mute_frames: 0,
+        rom_hash,
         port: settings.port,
         delay: settings.delay,
         ticks: 0,
@@ -397,6 +486,10 @@ fn begin(output: &Output, settings: &Settings, start: &mut Start) -> Front {
             front.menu.address = addr.clone();
         }
         act(&mut front, action);
+    } else if let Some(saved) = savegame::load()
+        && saved.rom_hash == rom_hash
+    {
+        pause_menu.open_startup_resume(savegame::summary(&saved));
     }
     front
 }
@@ -425,28 +518,174 @@ impl Finding {
     }
 }
 
-/// Bevy Update system routing F2, keyboard arrows, gamepad D-pad, and VDP clicks to `VideoMenu`.
+/// Bevy Update system for the ESC Pause Menu (Resume / Video Options / Save and Quit)
+/// and Startup Saved-Game Resume prompt.
+#[allow(clippy::too_many_arguments)]
+fn pause_menu_ui(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
+    viewport: Res<ViewportRect>,
+    input_cfg: Res<InputConfig>,
+    mut stick_state: ResMut<MenuStickState>,
+    mut pause_menu: ResMut<PauseMenu>,
+    mut video_menu: ResMut<VideoMenu>,
+    mut front: Option<ResMut<Front>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    pause_menu.tick();
+    if video_menu.open || video_menu.just_closed {
+        return;
+    }
+    let Some(ref mut front) = front else {
+        return;
+    };
+    let online_playing = front.net.as_ref().is_some_and(|n| *n.session.state() == State::Playing);
+    if front.menu_open || online_playing {
+        return;
+    }
+
+    if !pause_menu.open {
+        let clicked_bar = in_game_menu(&front.game)
+            && mouse.just_pressed(MouseButton::Left)
+            && windows
+                .single()
+                .ok()
+                .and_then(|w| w.cursor_position())
+                .and_then(|at| window_to_vdp(at, &viewport))
+                .is_some_and(|(x, y)| IN_GAME_MENU_BAR.contains(x, y));
+
+        if keys.just_pressed(KeyCode::Escape)
+            || gamepad_pause_pressed(&gamepads, &input_cfg)
+            || clicked_bar
+        {
+            pause_menu.open_in_game();
+        }
+        return;
+    }
+
+    let mut events = gamepad_pause_menu_inputs(&gamepads, &input_cfg, &mut stick_state);
+    if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) {
+        events.push(PauseMenuInput::Up);
+    }
+    if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) {
+        events.push(PauseMenuInput::Down);
+    }
+    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+        events.push(PauseMenuInput::Confirm);
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        events.push(PauseMenuInput::Back);
+    }
+    if mouse.just_pressed(MouseButton::Left)
+        && let Ok(w) = windows.single()
+        && let Some(at) = w.cursor_position()
+        && let Some((x, y)) = window_to_vdp(at, &viewport)
+    {
+        events.push(PauseMenuInput::Click(x, y));
+    }
+
+    for ev in events {
+        match pause_menu.input(ev) {
+            Some(PauseMenuAction::Resume) => {
+                front.mute_frames = 12;
+            }
+            Some(PauseMenuAction::OpenVideoOptions) => {
+                video_menu.open_from_pause();
+            }
+            Some(PauseMenuAction::SaveAndQuit) => {
+                let snapshot = front.recorder.snapshot(front.rom_hash, &front.game);
+                match savegame::save(&snapshot) {
+                    Ok(()) => {
+                        exit.write(AppExit::Success);
+                    }
+                    Err(e) => {
+                        eprintln!("couldn't save savegame.dat: {e}");
+                        pause_menu.notice = Some("SAVE FAILED!".into());
+                    }
+                }
+            }
+            Some(PauseMenuAction::LoadSavedGame) => {
+                if let Some(saved) = savegame::load() {
+                    match savegame::restore(&saved) {
+                        Ok((game, recorder)) => {
+                            front.game = game;
+                            front.recorder = recorder;
+                            front.linger = 0;
+                            front.mute_frames = 15;
+                            savegame::clear();
+                        }
+                        Err(e) => {
+                            eprintln!("couldn't restore saved game: {e}");
+                            pause_menu.reopen();
+                            pause_menu.notice = Some("LOAD FAILED".into());
+                        }
+                    }
+                }
+            }
+            Some(PauseMenuAction::StartNewGame) => {
+                savegame::clear();
+                front.mute_frames = 12;
+            }
+            None => {}
+        }
+    }
+}
+
+/// Bevy Update system routing F2, in-game menu bar clicks, keyboard arrows, gamepad D-pad/stick,
+/// and VDP clicks to `VideoMenu`.
 #[allow(clippy::too_many_arguments)]
 fn video_menu_ui(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
-    gamepads: Query<(Entity, &Gamepad)>,
+    gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
     viewport: Res<ViewportRect>,
+    monitors: Res<AvailableMonitors>,
     mut video_cfg: ResMut<VideoConfig>,
     input_cfg: Res<InputConfig>,
+    mut stick_state: ResMut<MenuStickState>,
     mut video_menu: ResMut<VideoMenu>,
+    mut pause_menu: ResMut<PauseMenu>,
+    front: Option<Res<Front>>,
 ) {
     video_menu.tick();
     if keys.just_pressed(KeyCode::F2) {
-        video_menu.toggle();
-        return;
-    }
-    if !video_menu.open {
+        if video_menu.open {
+            let return_to_pause = video_menu.return_to_pause;
+            video_menu.toggle();
+            if return_to_pause {
+                pause_menu.reopen();
+            }
+        } else if pause_menu.open {
+            pause_menu.open = false;
+            video_menu.open_from_pause();
+        } else {
+            video_menu.open_standalone();
+        }
         return;
     }
 
-    let mut events = gamepad_video_menu_inputs(&gamepads, &input_cfg);
+    if !video_menu.open {
+        // Clicking "[F2] VIDEO OPTIONS" on the ROM's Main Menu or Options screen opens VideoMenu
+        if !pause_menu.open
+            && let Some(front) = front.as_ref()
+            && !front.menu_open
+            && front.net.is_none()
+            && in_game_menu(&front.game)
+            && mouse.just_pressed(MouseButton::Left)
+            && let Ok(w) = windows.single()
+            && let Some(at) = w.cursor_position()
+            && let Some((x, y)) = window_to_vdp(at, &viewport)
+            && IN_GAME_VIDEO_BAR.contains(x, y)
+        {
+            video_menu.open_standalone();
+        }
+        return;
+    }
+
+    let mut events = gamepad_video_menu_inputs(&gamepads, &input_cfg, &mut stick_state);
     if keys.just_pressed(KeyCode::ArrowUp) {
         events.push(VideoMenuInput::Up);
     }
@@ -473,11 +712,21 @@ fn video_menu_ui(
         events.push(VideoMenuInput::Click(x, y));
     }
 
+    let monitor_count = monitors.monitors.len();
     for ev in events {
-        if let Some(VideoMenuAction::ApplyAndSave) = video_menu.input(ev, &mut video_cfg)
-            && let Err(e) = config::save(&video_cfg, &input_cfg)
-        {
-            eprintln!("couldn't save settings.cfg: {e}");
+        match video_menu.input(ev, &mut video_cfg, monitor_count) {
+            Some(VideoMenuAction::ApplyAndSave) => {
+                if let Err(e) = config::save(&video_cfg, &input_cfg) {
+                    eprintln!("couldn't save settings.cfg: {e}");
+                }
+            }
+            Some(VideoMenuAction::Close) => {
+                if video_menu.return_to_pause {
+                    video_menu.return_to_pause = false;
+                    pause_menu.reopen();
+                }
+            }
+            None => {}
         }
     }
 }
@@ -491,11 +740,10 @@ fn find_rom(
     mut drops: MessageReader<FileDragAndDrop>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
-    gamepads: Query<(Entity, &Gamepad)>,
-    viewport: Res<ViewportRect>,
-    video_cfg: Res<VideoConfig>,
-    input_cfg: Res<InputConfig>,
-    video_menu: Res<VideoMenu>,
+    gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
+    env: MenuEnv,
+    mut stick_state: ResMut<MenuStickState>,
+    mut pause_menu: ResMut<PauseMenu>,
     mut finding: ResMut<Finding>,
     output: Res<Output>,
     settings: Res<Settings>,
@@ -518,9 +766,9 @@ fn find_rom(
             actions.push(finding.screen.dropped(path_buf));
         }
     }
-    if !video_menu.open && !video_menu.just_closed {
-        let mut evs = inputs(typed, &mouse, &windows, &viewport);
-        evs.extend(gamepad_menu_inputs(&gamepads, &input_cfg));
+    if !env.video_menu.open && !env.video_menu.just_closed {
+        let mut evs = inputs(typed, &mouse, &windows, &env.viewport);
+        evs.extend(gamepad_menu_inputs(&gamepads, &env.input_cfg, &mut stick_state));
         for input in evs {
             actions.extend(finding.screen.input(input));
         }
@@ -543,9 +791,9 @@ fn find_rom(
             locate::Action::Load(path) => match rom::install_from(&path) {
                 Ok(()) => {
                     remember(&path);
-                    let mut front = begin(&output, &settings, &mut start);
-                    // (the key that started it isn't for the game)
-                    front.mute = true;
+                    let mut front = begin(&output, &settings, &mut start, &mut pause_menu);
+                    // Briefly ignore held buttons from the ROM screen without locking out drift
+                    front.mute_frames = 15;
                     commands.insert_resource(front);
                     commands.remove_resource::<Finding>();
                     return;
@@ -560,8 +808,8 @@ fn find_rom(
     if let Some(mut image) = images.get_mut(&output.screen) {
         let mut picture = vec![0; render::WIDTH * render::HEIGHT * 4];
         finding.screen.draw(&mut picture, finding.ticks);
-        if video_menu.open {
-            video_menu.draw(&mut picture, &video_cfg);
+        if env.video_menu.open {
+            env.video_menu.draw(&mut picture, &env.video_cfg, &env.monitors);
         }
         image.data = Some(picture);
     }
@@ -570,21 +818,27 @@ fn find_rom(
 #[allow(clippy::too_many_arguments)]
 fn step(
     keys: Res<ButtonInput<KeyCode>>,
-    gamepads: Query<(Entity, &Gamepad)>,
+    gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
     input_cfg: Res<InputConfig>,
+    mut active_pads: ResMut<ActiveGamepads>,
     video_menu: Res<VideoMenu>,
+    pause_menu: Res<PauseMenu>,
     mut front: ResMut<Front>,
     mut windows: Query<&mut Window>,
 ) {
-    if video_menu.open {
+    if video_menu.open || pause_menu.open {
         return;
     }
     let front = &mut *front;
     front.ticks += 1;
-    let mut pads = read_pads(&keys, &gamepads, &input_cfg);
-    if front.mute {
-        front.mute = pads != [0, 0];
-        pads = [0, 0];
+    let mut pads = read_pads(&keys, &gamepads, &input_cfg, &mut active_pads);
+    if front.mute_frames > 0 {
+        if pads == [0, 0] {
+            front.mute_frames = 0;
+        } else {
+            front.mute_frames -= 1;
+            pads = [0, 0];
+        }
     }
     if let Some(net) = front.net.as_mut() {
         net.session.receive();
@@ -593,7 +847,7 @@ fn step(
                 if front.menu_open {
                     // (just connected: the keys that got us here don't count in the lobby)
                     front.menu_open = false;
-                    front.mute = true;
+                    front.mute_frames = 15;
                     pads = [0, 0];
                 }
                 play_online(net, pads[0]);
@@ -607,7 +861,7 @@ fn step(
             State::Closed(why) => {
                 front.net = None;
                 front.menu_open = true;
-                front.mute = true;
+                front.mute_frames = 15;
                 front.menu.show(Screen::Notice(why));
             }
             State::Waiting | State::Connecting => net.session.send(),
@@ -615,7 +869,12 @@ fn step(
     }
     // This machine's game: played as usual, or running on its own under the menus.
     let local = if front.menu_open { [0, 0] } else { pads };
-    play_frame(&mut front.game, &mut front.linger, BOOT_SEED, local);
+    let rebooted = play_frame(&mut front.game, &mut front.linger, BOOT_SEED, local);
+    if rebooted {
+        front.recorder.reset(BOOT_SEED, front.game.engine.console);
+    } else {
+        front.recorder.record(local);
+    }
     front.audio.frame(front.game.sounds());
     front.game.engine.network_line = true;
     if front.game.engine.network_chosen {
@@ -751,8 +1010,8 @@ fn boot(seed: u32) -> Result<Game, String> {
 }
 
 /// One frame of the game. When the flow reaches something not ported yet, it says so
-/// (in the title) for a second, then powers on again.
-fn play_frame(game: &mut Game, linger: &mut u32, seed: u32, pads: [u8; 2]) {
+/// (in the title) for a second, then powers on again (returning `true`).
+fn play_frame(game: &mut Game, linger: &mut u32, seed: u32, pads: [u8; 2]) -> bool {
     game.frame(pads);
     if let Status::Stopped(_) = game.status {
         *linger += 1;
@@ -761,8 +1020,10 @@ fn play_frame(game: &mut Game, linger: &mut u32, seed: u32, pads: [u8; 2]) {
                 *game = g;
             }
             *linger = 0;
+            return true;
         }
     }
+    false
 }
 
 /// Does what the network menus ask.
@@ -791,7 +1052,7 @@ fn act(front: &mut Front, action: Action) {
         }
         Action::Close => {
             front.menu_open = false;
-            front.mute = true;
+            front.mute_frames = 15;
         }
     }
 }
@@ -802,21 +1063,22 @@ fn random_seed() -> u32 {
     (t.as_nanos() as u32) ^ std::process::id().rotate_left(16) | 1
 }
 
-/// Keys and clicks for the menus (and Esc: back, leave the network game, or quit).
+/// Keys and clicks for the network menus (and Esc to leave an active network match).
 #[allow(clippy::too_many_arguments)]
 fn ui(
     typed: MessageReader<KeyboardInput>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
-    gamepads: Query<(Entity, &Gamepad)>,
+    gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
     viewport: Res<ViewportRect>,
     input_cfg: Res<InputConfig>,
+    mut stick_state: ResMut<MenuStickState>,
     video_menu: Res<VideoMenu>,
+    pause_menu: Res<PauseMenu>,
     mut front: ResMut<Front>,
-    mut exit: MessageWriter<AppExit>,
 ) {
     let mut evs = inputs(typed, &mouse, &windows, &viewport);
-    if video_menu.open || video_menu.just_closed {
+    if video_menu.open || video_menu.just_closed || pause_menu.open || pause_menu.just_closed {
         return;
     }
     let front = &mut *front;
@@ -824,7 +1086,7 @@ fn ui(
         return;
     }
     if front.menu_open {
-        evs.extend(gamepad_menu_inputs(&gamepads, &input_cfg));
+        evs.extend(gamepad_menu_inputs(&gamepads, &input_cfg, &mut stick_state));
     }
     for input in evs {
         let playing = front.net.as_ref().is_some_and(|n| *n.session.state() == State::Playing);
@@ -834,12 +1096,10 @@ fn ui(
             {
                 net.session.leave("you left the game");
             }
-        } else if front.menu_open {
-            if let Some(action) = front.menu.input(input) {
-                act(front, action);
-            }
-        } else if input == Input::Back {
-            exit.write(AppExit::Success);
+        } else if front.menu_open
+            && let Some(action) = front.menu.input(input)
+        {
+            act(front, action);
         }
     }
 }
@@ -901,10 +1161,14 @@ impl Glitch {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show(
     front: Res<Front>,
     video_cfg: Res<VideoConfig>,
+    monitors: Res<AvailableMonitors>,
+    active_pads: Res<ActiveGamepads>,
     video_menu: Res<VideoMenu>,
+    pause_menu: Res<PauseMenu>,
     mut images: ResMut<Assets<Image>>,
     mut glitch: ResMut<Glitch>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -941,9 +1205,14 @@ fn show(
         }
     } else if front.menu_open {
         front.menu.draw(&mut picture, front.ticks);
+    } else if !pause_menu.open && !video_menu.open && in_game_menu(&front.game) {
+        draw_in_game_menu_bar(&mut picture);
+    }
+    if pause_menu.open {
+        pause_menu.draw(&mut picture, active_pads.detected_count);
     }
     if video_menu.open {
-        video_menu.draw(&mut picture, &video_cfg);
+        video_menu.draw(&mut picture, &video_cfg, &monitors);
     }
     if let Some(mut image) = images.get_mut(&front.screen) {
         image.data = Some(picture);

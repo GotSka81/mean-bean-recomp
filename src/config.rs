@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use crate::input::{GamepadLayout, InputConfig};
-use crate::video::{AspectMode, DisplayMode, FilterMode, ScaleMode, ScanlineMode, VideoConfig};
+use crate::video::{
+    AspectMode, DisplayMode, FilterMode, MonitorChoice, ScaleMode, ScanlineMode, VideoConfig,
+};
 
 fn settings_file() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -37,6 +39,15 @@ pub fn load() -> (VideoConfig, InputConfig) {
                 "borderless" => video.display_mode = DisplayMode::Borderless,
                 "exclusive" => video.display_mode = DisplayMode::Exclusive,
                 _ => {}
+            },
+            "monitor" => match v {
+                "primary" => video.monitor = MonitorChoice::Primary,
+                "current" => video.monitor = MonitorChoice::Current,
+                idx => {
+                    if let Ok(n) = idx.parse::<usize>() {
+                        video.monitor = MonitorChoice::Index(n);
+                    }
+                }
             },
             "scale_multiplier" => {
                 if let Ok(n) = v.parse::<u32>() {
@@ -100,6 +111,11 @@ pub fn save(video: &VideoConfig, input: &InputConfig) -> Result<(), String> {
         DisplayMode::Borderless => "borderless",
         DisplayMode::Exclusive => "exclusive",
     };
+    let monitor = match video.monitor {
+        MonitorChoice::Primary => "primary".to_string(),
+        MonitorChoice::Current => "current".to_string(),
+        MonitorChoice::Index(n) => n.to_string(),
+    };
     let scale = match video.scale_mode {
         ScaleMode::AutoFit => "auto".to_string(),
         ScaleMode::Integer => "integer".to_string(),
@@ -128,6 +144,7 @@ pub fn save(video: &VideoConfig, input: &InputConfig) -> Result<(), String> {
     let body = format!(
         "# Mean Bean Recomp fork settings\n\
          display_mode={display}\n\
+         monitor={monitor}\n\
          scale_multiplier={}\n\
          scale_mode={scale}\n\
          aspect={aspect}\n\
@@ -146,8 +163,9 @@ pub fn save(video: &VideoConfig, input: &InputConfig) -> Result<(), String> {
 }
 
 // Workbench defaults baked into VideoConfig::default() / InputConfig::default():
-//   display_mode     = borderless
-//   scale_multiplier = 6
+//   display_mode     = windowed
+//   monitor          = primary
+//   scale_multiplier = 3
 //   scale_mode       = fixed
 //   aspect           = crt4x3
 //   filter           = nearest

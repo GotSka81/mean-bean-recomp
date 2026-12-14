@@ -1,12 +1,12 @@
-//! Dynamic resolution scaling, display output modes (Windowed, Borderless Window,
-//! Exclusive Fullscreen), aspect ratio modes, and texture filtering for the
-//! 320 x 224 Mega Drive VDP framebuffer.
+//! Dynamic resolution scaling, monitor selection, display output modes (Windowed,
+//! Borderless Window, Exclusive Fullscreen), aspect ratio modes, texture filtering, and
+//! CRT scanlines for the 320 x 224 Mega Drive VDP framebuffer.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::window::{MonitorSelection, VideoModeSelection, WindowMode};
+use bevy::window::{Monitor, MonitorSelection, VideoModeSelection, WindowMode, WindowPosition};
 
 use crate::render;
 
@@ -15,21 +15,78 @@ use crate::render;
 pub enum DisplayMode {
     /// Standard resizable OS window sized to `320 * scale_multiplier` x `224 * scale_multiplier`.
     Windowed,
-    /// Borderless fullscreen window covering the active display.
+    /// Borderless fullscreen window covering the selected display.
     Borderless,
-    /// Dedicated exclusive fullscreen mode on the active display.
+    /// Dedicated exclusive fullscreen mode on the selected display.
     Exclusive,
 }
 
 impl DisplayMode {
-    pub fn to_window_mode(self) -> WindowMode {
+    pub fn to_window_mode(self, monitor: MonitorSelection) -> WindowMode {
         match self {
             DisplayMode::Windowed => WindowMode::Windowed,
-            DisplayMode::Borderless => WindowMode::BorderlessFullscreen(MonitorSelection::Current),
-            DisplayMode::Exclusive => {
-                WindowMode::Fullscreen(MonitorSelection::Current, VideoModeSelection::Current)
-            }
+            DisplayMode::Borderless => WindowMode::BorderlessFullscreen(monitor),
+            DisplayMode::Exclusive => WindowMode::Fullscreen(monitor, VideoModeSelection::Current),
         }
+    }
+}
+
+/// Target display monitor selectable in Video Output Options or `--monitor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorChoice {
+    /// OS primary monitor.
+    Primary,
+    /// Whichever monitor currently hosts the window.
+    Current,
+    /// Specific connected monitor by sorted index (0 = Monitor 1, 1 = Monitor 2, ...).
+    Index(usize),
+}
+
+impl MonitorChoice {
+    pub fn to_monitor_selection(self, available: &AvailableMonitors) -> MonitorSelection {
+        match self {
+            MonitorChoice::Primary => MonitorSelection::Primary,
+            MonitorChoice::Current => MonitorSelection::Current,
+            MonitorChoice::Index(idx) => available
+                .monitors
+                .get(idx)
+                .map(|(entity, _)| MonitorSelection::Entity(*entity))
+                .unwrap_or(MonitorSelection::Index(idx)),
+        }
+    }
+}
+
+/// Discovered OS monitors sorted left-to-right, top-to-bottom for stable indexing.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct AvailableMonitors {
+    pub monitors: Vec<(Entity, String)>,
+}
+
+/// Keeps `AvailableMonitors` synced with Bevy's live `Monitor` entities.
+pub fn sync_monitors(
+    query: Query<(Entity, &Monitor)>,
+    mut available: ResMut<AvailableMonitors>,
+) {
+    let mut found: Vec<(i32, i32, Entity, String)> = query
+        .iter()
+        .map(|(entity, m)| {
+            let w = m.physical_width;
+            let h = m.physical_height;
+            let label = format!("{w}X{h}");
+            (m.physical_position.x, m.physical_position.y, entity, label)
+        })
+        .collect();
+
+    found.sort_by_key(|(x, y, entity, _)| (*x, *y, *entity));
+
+    let next: Vec<(Entity, String)> = found
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, _, entity, res))| (entity, format!("MON {} {res}", i + 1)))
+        .collect();
+
+    if available.monitors != next {
+        available.monitors = next;
     }
 }
 
@@ -84,6 +141,7 @@ impl ScanlineMode {
 #[derive(Resource, Clone, Debug)]
 pub struct VideoConfig {
     pub display_mode: DisplayMode,
+    pub monitor: MonitorChoice,
     pub scale_mode: ScaleMode,
     /// User-configurable resolution multiplier (1..=6), replacing upstream `const SCALE: f32 = 3.0`.
     pub scale_multiplier: u32,
@@ -95,9 +153,10 @@ pub struct VideoConfig {
 impl Default for VideoConfig {
     fn default() -> Self {
         Self {
-            display_mode: DisplayMode::Borderless,
-            scale_mode: ScaleMode::Fixed(6),
-            scale_multiplier: 6,
+            display_mode: DisplayMode::Windowed,
+            monitor: MonitorChoice::Primary,
+            scale_mode: ScaleMode::Fixed(3),
+            scale_multiplier: 3,
             aspect_mode: AspectMode::Crt4x3,
             filter_mode: FilterMode::Nearest,
             scanlines: ScanlineMode::Subtle,
@@ -147,8 +206,8 @@ pub struct ViewportRect {
 impl Default for ViewportRect {
     fn default() -> Self {
         Self {
-            width: render::WIDTH as f32 * 6.0,
-            height: render::HEIGHT as f32 * 6.0,
+            width: render::WIDTH as f32 * 3.0,
+            height: render::HEIGHT as f32 * 3.0,
             offset_x: 0.0,
             offset_y: 0.0,
         }
@@ -286,20 +345,27 @@ pub fn window_to_vdp(cursor: Vec2, vp: &ViewportRect) -> Option<(i32, i32)> {
     }
 }
 
-/// Applies DisplayMode (Windowed, Borderless, Exclusive) and Windowed resolution multiplier
-/// whenever `VideoConfig` changes from the in-game menu or hotkeys.
+/// Applies DisplayMode (Windowed, Borderless, Exclusive), selected Monitor, and Windowed
+/// resolution multiplier whenever `VideoConfig` changes from the menu or hotkeys.
 pub fn sync_window_mode(
     video: Res<VideoConfig>,
+    monitors: Res<AvailableMonitors>,
     mut windows: Query<&mut Window>,
 ) {
-    if !video.is_changed() {
+    let monitor_list_ready =
+        monitors.is_changed() && matches!(video.monitor, MonitorChoice::Index(_));
+    if !video.is_changed() && !monitor_list_ready {
         return;
     }
     let Ok(mut window) = windows.single_mut() else { return };
-    window.mode = video.display_mode.to_window_mode();
+    let mon_sel = video.monitor.to_monitor_selection(&monitors);
+    window.mode = video.display_mode.to_window_mode(mon_sel);
     if video.display_mode == DisplayMode::Windowed {
         let (w, h) = video.windowed_size();
         window.resolution.set(w as f32, h as f32);
+        if video.monitor != MonitorChoice::Current {
+            window.position = WindowPosition::Centered(mon_sel);
+        }
     }
 }
 
@@ -345,7 +411,8 @@ pub fn sync_viewport(
     }
 }
 
-/// Handles display hotkeys: F11 / Alt+Enter (display mode), F5 (aspect), F6 (integer), F7 (texture filter), F8 (scanlines), [ / ] (scale multiplier).
+/// Handles display hotkeys: F11 / Alt+Enter (display mode), F5 (aspect), F6 (integer),
+/// F7 (texture filter), F8 (scanlines), [ / ] (scale multiplier).
 pub fn video_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     mut video: ResMut<VideoConfig>,
@@ -380,14 +447,15 @@ mod tests {
 
     #[test]
     fn display_modes_map_to_bevy_window_modes() {
-        assert_eq!(DisplayMode::Windowed.to_window_mode(), WindowMode::Windowed);
+        let mon = MonitorSelection::Primary;
+        assert_eq!(DisplayMode::Windowed.to_window_mode(mon), WindowMode::Windowed);
         assert_eq!(
-            DisplayMode::Borderless.to_window_mode(),
-            WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+            DisplayMode::Borderless.to_window_mode(mon),
+            WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
         );
         assert_eq!(
-            DisplayMode::Exclusive.to_window_mode(),
-            WindowMode::Fullscreen(MonitorSelection::Current, VideoModeSelection::Current)
+            DisplayMode::Exclusive.to_window_mode(mon),
+            WindowMode::Fullscreen(MonitorSelection::Primary, VideoModeSelection::Current)
         );
     }
 
