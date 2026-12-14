@@ -345,28 +345,70 @@ pub fn window_to_vdp(cursor: Vec2, vp: &ViewportRect) -> Option<(i32, i32)> {
     }
 }
 
+/// Set to `true` while the ROM locator screen is showing so the window stays in standard
+/// Windowed mode and users can drag-and-drop their ROM file onto it.
+#[derive(Resource, Default, Debug)]
+pub struct RomLocatorActive(pub bool);
+
+#[derive(Default, PartialEq, Eq)]
+pub struct LastWindowSync {
+    initialized: bool,
+    mode: Option<DisplayMode>,
+    monitor: Option<MonitorChoice>,
+    monitor_count: usize,
+    size: (u32, u32),
+}
+
 /// Applies DisplayMode (Windowed, Borderless, Exclusive), selected Monitor, and Windowed
-/// resolution multiplier whenever `VideoConfig` changes from the menu or hotkeys.
+/// resolution multiplier only when the effective settings actually change.
 pub fn sync_window_mode(
     video: Res<VideoConfig>,
     monitors: Res<AvailableMonitors>,
+    locator: Res<RomLocatorActive>,
+    mut last: Local<LastWindowSync>,
     mut windows: Query<&mut Window>,
 ) {
-    let monitor_list_ready =
-        monitors.is_changed() && matches!(video.monitor, MonitorChoice::Index(_));
-    if !video.is_changed() && !monitor_list_ready {
+    let effective_mode = if locator.0 { DisplayMode::Windowed } else { video.display_mode };
+    let size = video.windowed_size();
+    let monitor_count = monitors.monitors.len();
+
+    if !last.initialized {
+        last.initialized = true;
+        last.mode = Some(effective_mode);
+        last.monitor = Some(video.monitor);
+        last.monitor_count = monitor_count;
+        last.size = size;
         return;
     }
+
+    let mode_changed = last.mode != Some(effective_mode);
+    let monitor_changed = last.monitor != Some(video.monitor)
+        || (matches!(video.monitor, MonitorChoice::Index(_)) && last.monitor_count != monitor_count);
+    let size_changed = last.size != size;
+
+    if !mode_changed && !monitor_changed && !(effective_mode == DisplayMode::Windowed && size_changed) {
+        return;
+    }
+
     let Ok(mut window) = windows.single_mut() else { return };
     let mon_sel = video.monitor.to_monitor_selection(&monitors);
-    window.mode = video.display_mode.to_window_mode(mon_sel);
-    if video.display_mode == DisplayMode::Windowed {
-        let (w, h) = video.windowed_size();
-        window.resolution.set(w as f32, h as f32);
-        if video.monitor != MonitorChoice::Current {
+
+    if mode_changed || (effective_mode != DisplayMode::Windowed && monitor_changed) {
+        window.mode = effective_mode.to_window_mode(mon_sel);
+    }
+    if effective_mode == DisplayMode::Windowed {
+        if size_changed || mode_changed {
+            window.resolution.set(size.0 as f32, size.1 as f32);
+        }
+        if monitor_changed && video.monitor != MonitorChoice::Current {
             window.position = WindowPosition::Centered(mon_sel);
         }
     }
+
+    last.mode = Some(effective_mode);
+    last.monitor = Some(video.monitor);
+    last.monitor_count = monitor_count;
+    last.size = size;
 }
 
 /// Updates the VDP sprite size, texture filter sampler, and CRT scanline overlay whenever

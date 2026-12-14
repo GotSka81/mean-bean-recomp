@@ -37,28 +37,25 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use bean_machine::actors::Actor;
 use bean_machine::config;
 use bean_machine::game::{Game, Status};
 use bean_machine::input::{
-    ActiveGamepads, GamepadLayout, InputConfig, MenuStickState, gamepad_menu_inputs,
+    ActiveGamepads, GamepadLayout, InputConfig, LinuxJoydev, MenuStickState, gamepad_menu_inputs,
     gamepad_pause_menu_inputs, gamepad_pause_pressed, gamepad_video_menu_inputs,
     log_connected_gamepads, read_pads,
 };
 use bean_machine::locate::{self, Locate};
 use bean_machine::netmenu::{Action, Input, NetMenu, Screen};
 use bean_machine::netplay::{self, Session, State};
-use bean_machine::pausemenu::{
-    IN_GAME_MENU_BAR, IN_GAME_VIDEO_BAR, PauseMenu, PauseMenuAction, PauseMenuInput,
-    draw_in_game_menu_bar,
-};
+use bean_machine::pausemenu::{PauseMenu, PauseMenuAction, PauseMenuInput};
 use bean_machine::rollback::{self, Rollback};
 use bean_machine::savegame::{self, InputRecorder};
 use bean_machine::sound::Cue;
 use bean_machine::video::{
-    AspectMode, AvailableMonitors, DisplayMode, FilterMode, MonitorChoice, ScaleMode, ScanlineMode,
-    ScanlineSprite, ScreenSprite, VideoConfig, ViewportRect, build_scanline_image, sync_monitors,
-    sync_viewport, sync_window_mode, video_hotkeys, window_to_vdp,
+    AspectMode, AvailableMonitors, DisplayMode, FilterMode, MonitorChoice, RomLocatorActive,
+    ScaleMode, ScanlineMode, ScanlineSprite, ScreenSprite, VideoConfig, ViewportRect,
+    build_scanline_image, sync_monitors, sync_viewport, sync_window_mode, video_hotkeys,
+    window_to_vdp,
 };
 use bean_machine::videomenu::{VideoMenu, VideoMenuAction, VideoMenuInput};
 use bean_machine::{render, rom};
@@ -70,7 +67,7 @@ use bevy::input::ButtonState;
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::window::{FileDragAndDrop, MonitorSelection, WindowPosition};
+use bevy::window::{FileDragAndDrop, MonitorSelection, WindowMode, WindowPosition};
 
 /// The random seed as the boot code leaves it (the game draws from it every frame, so
 /// what follows depends on when buttons are pressed, as on the console).
@@ -281,15 +278,6 @@ fn fail(e: impl std::fmt::Display) -> ! {
     std::process::exit(2);
 }
 
-/// True while the ROM is showing its Main Menu or Options screen.
-fn in_game_menu(game: &Game) -> bool {
-    game.engine
-        .slots
-        .iter()
-        .flatten()
-        .any(|a| matches!(a, Actor::MainMenu(_) | Actor::Options(_)))
-}
-
 /// Hosting or joining from the command line.
 #[derive(Resource)]
 struct Start(Option<Action>);
@@ -302,9 +290,31 @@ struct MenuEnv<'w> {
     video_cfg: Res<'w, VideoConfig>,
     input_cfg: Res<'w, InputConfig>,
     video_menu: Res<'w, VideoMenu>,
+    joydev: Res<'w, LinuxJoydev>,
+}
+
+#[cfg(target_os = "linux")]
+fn prefer_x11_if_available() {
+    // winit 0.30's native Wayland backend breaks FileDragAndDrop (the drag cursor sticks at
+    // the window edge on KDE/GNOME Wayland) and ignores WindowPosition/monitor placement.
+    // When XWayland (DISPLAY) is running, unsetting WAYLAND_DISPLAY selects X11 cleanly so
+    // ROM drag-and-drop and monitor selection work reliably. Set MBM_WAYLAND=1 to opt out.
+    if std::env::var_os("MBM_WAYLAND").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var_os("DISPLAY").is_some()
+    {
+        // SAFETY: invoked at the start of main() before any worker threads exist.
+        unsafe {
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("WAYLAND_SOCKET");
+        }
+    }
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    prefer_x11_if_available();
+
     let args = args().unwrap_or_else(|e| fail(e));
     let (mut video_cfg, mut input_cfg) = config::load();
     apply_cli_overrides(&args, &mut video_cfg, &mut input_cfg);
@@ -314,14 +324,8 @@ fn main() {
         MonitorChoice::Current => MonitorSelection::Current,
         MonitorChoice::Index(idx) => MonitorSelection::Index(idx),
     };
-    let init_mode = video_cfg.display_mode.to_window_mode(init_mon);
-    let init_pos = if video_cfg.monitor == MonitorChoice::Current {
-        WindowPosition::Automatic
-    } else {
-        WindowPosition::Centered(init_mon)
-    };
 
-    // Without a ROM that works, the ROM screen comes up first.
+    // Without a ROM that works, the ROM screen comes up first in a normal draggable window.
     let path = rom_path(&args);
     let finding = match path.as_deref().map(|p| (p, rom::install_from(p))) {
         Some((p, Ok(()))) => {
@@ -331,6 +335,18 @@ fn main() {
         Some((p, Err(e))) => Some(Finding::new(Locate::new(Some(p), Some(e)))),
         None => Some(Finding::new(Locate::new(None, None))),
     };
+    let locator_active = finding.is_some();
+    let init_mode = if locator_active {
+        WindowMode::Windowed
+    } else {
+        video_cfg.display_mode.to_window_mode(init_mon)
+    };
+    let init_pos = if locator_active || video_cfg.monitor == MonitorChoice::Current {
+        WindowPosition::Automatic
+    } else {
+        WindowPosition::Centered(init_mon)
+    };
+
     let start = match (args.host, args.join) {
         (Some(_), _) => Some(Action::Host),
         (_, Some(addr)) => Some(Action::Join(addr)),
@@ -355,8 +371,10 @@ fn main() {
         .insert_resource(Time::<Fixed>::from_hz(60.0))
         .insert_resource(video_cfg)
         .insert_resource(input_cfg)
+        .insert_resource(RomLocatorActive(locator_active))
         .insert_resource(AvailableMonitors::default())
         .insert_resource(ActiveGamepads::default())
+        .insert_resource(LinuxJoydev::start())
         .insert_resource(MenuStickState::default())
         .insert_resource(VideoMenu::new())
         .insert_resource(PauseMenu::new())
@@ -526,6 +544,7 @@ fn pause_menu_ui(
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
+    joydev: Res<LinuxJoydev>,
     viewport: Res<ViewportRect>,
     input_cfg: Res<InputConfig>,
     mut stick_state: ResMut<MenuStickState>,
@@ -547,25 +566,15 @@ fn pause_menu_ui(
     }
 
     if !pause_menu.open {
-        let clicked_bar = in_game_menu(&front.game)
-            && mouse.just_pressed(MouseButton::Left)
-            && windows
-                .single()
-                .ok()
-                .and_then(|w| w.cursor_position())
-                .and_then(|at| window_to_vdp(at, &viewport))
-                .is_some_and(|(x, y)| IN_GAME_MENU_BAR.contains(x, y));
-
         if keys.just_pressed(KeyCode::Escape)
-            || gamepad_pause_pressed(&gamepads, &input_cfg)
-            || clicked_bar
+            || gamepad_pause_pressed(&gamepads, &joydev, &input_cfg, &mut stick_state)
         {
             pause_menu.open_in_game();
         }
         return;
     }
 
-    let mut events = gamepad_pause_menu_inputs(&gamepads, &input_cfg, &mut stick_state);
+    let mut events = gamepad_pause_menu_inputs(&gamepads, &joydev, &input_cfg, &mut stick_state);
     if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) {
         events.push(PauseMenuInput::Up);
     }
@@ -633,14 +642,15 @@ fn pause_menu_ui(
     }
 }
 
-/// Bevy Update system routing F2, in-game menu bar clicks, keyboard arrows, gamepad D-pad/stick,
-/// and VDP clicks to `VideoMenu`.
+/// Bevy Update system routing F2, keyboard arrows, gamepad D-pad/stick, and VDP clicks
+/// to `VideoMenu` (opened from the Pause Menu or via F2).
 #[allow(clippy::too_many_arguments)]
 fn video_menu_ui(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
+    joydev: Res<LinuxJoydev>,
     viewport: Res<ViewportRect>,
     monitors: Res<AvailableMonitors>,
     mut video_cfg: ResMut<VideoConfig>,
@@ -648,7 +658,6 @@ fn video_menu_ui(
     mut stick_state: ResMut<MenuStickState>,
     mut video_menu: ResMut<VideoMenu>,
     mut pause_menu: ResMut<PauseMenu>,
-    front: Option<Res<Front>>,
 ) {
     video_menu.tick();
     if keys.just_pressed(KeyCode::F2) {
@@ -668,24 +677,10 @@ fn video_menu_ui(
     }
 
     if !video_menu.open {
-        // Clicking "[F2] VIDEO OPTIONS" on the ROM's Main Menu or Options screen opens VideoMenu
-        if !pause_menu.open
-            && let Some(front) = front.as_ref()
-            && !front.menu_open
-            && front.net.is_none()
-            && in_game_menu(&front.game)
-            && mouse.just_pressed(MouseButton::Left)
-            && let Ok(w) = windows.single()
-            && let Some(at) = w.cursor_position()
-            && let Some((x, y)) = window_to_vdp(at, &viewport)
-            && IN_GAME_VIDEO_BAR.contains(x, y)
-        {
-            video_menu.open_standalone();
-        }
         return;
     }
 
-    let mut events = gamepad_video_menu_inputs(&gamepads, &input_cfg, &mut stick_state);
+    let mut events = gamepad_video_menu_inputs(&gamepads, &joydev, &input_cfg, &mut stick_state);
     if keys.just_pressed(KeyCode::ArrowUp) {
         events.push(VideoMenuInput::Up);
     }
@@ -768,7 +763,7 @@ fn find_rom(
     }
     if !env.video_menu.open && !env.video_menu.just_closed {
         let mut evs = inputs(typed, &mouse, &windows, &env.viewport);
-        evs.extend(gamepad_menu_inputs(&gamepads, &env.input_cfg, &mut stick_state));
+        evs.extend(gamepad_menu_inputs(&gamepads, &env.joydev, &env.input_cfg, &mut stick_state));
         for input in evs {
             actions.extend(finding.screen.input(input));
         }
@@ -794,6 +789,7 @@ fn find_rom(
                     let mut front = begin(&output, &settings, &mut start, &mut pause_menu);
                     // Briefly ignore held buttons from the ROM screen without locking out drift
                     front.mute_frames = 15;
+                    commands.insert_resource(RomLocatorActive(false));
                     commands.insert_resource(front);
                     commands.remove_resource::<Finding>();
                     return;
@@ -819,6 +815,7 @@ fn find_rom(
 fn step(
     keys: Res<ButtonInput<KeyCode>>,
     gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
+    joydev: Res<LinuxJoydev>,
     input_cfg: Res<InputConfig>,
     mut active_pads: ResMut<ActiveGamepads>,
     video_menu: Res<VideoMenu>,
@@ -831,7 +828,7 @@ fn step(
     }
     let front = &mut *front;
     front.ticks += 1;
-    let mut pads = read_pads(&keys, &gamepads, &input_cfg, &mut active_pads);
+    let mut pads = read_pads(&keys, &gamepads, &joydev, &input_cfg, &mut active_pads);
     if front.mute_frames > 0 {
         if pads == [0, 0] {
             front.mute_frames = 0;
@@ -1070,6 +1067,7 @@ fn ui(
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     gamepads: Query<(Entity, &Gamepad, Option<&Name>)>,
+    joydev: Res<LinuxJoydev>,
     viewport: Res<ViewportRect>,
     input_cfg: Res<InputConfig>,
     mut stick_state: ResMut<MenuStickState>,
@@ -1086,7 +1084,7 @@ fn ui(
         return;
     }
     if front.menu_open {
-        evs.extend(gamepad_menu_inputs(&gamepads, &input_cfg, &mut stick_state));
+        evs.extend(gamepad_menu_inputs(&gamepads, &joydev, &input_cfg, &mut stick_state));
     }
     for input in evs {
         let playing = front.net.as_ref().is_some_and(|n| *n.session.state() == State::Playing);
@@ -1205,8 +1203,6 @@ fn show(
         }
     } else if front.menu_open {
         front.menu.draw(&mut picture, front.ticks);
-    } else if !pause_menu.open && !video_menu.open && in_game_menu(&front.game) {
-        draw_in_game_menu_bar(&mut picture);
     }
     if pause_menu.open {
         pause_menu.draw(&mut picture, active_pads.detected_count);

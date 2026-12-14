@@ -1,7 +1,7 @@
 //! In-game Video Output Options overlay menu (drawn onto the 320 x 224 VDP
 //! framebuffer via `overlay::Canvas`, following the same architecture as `netmenu.rs`).
 //!
-//! Toggle anytime with F2, from the in-game menu bar, or from the ESC Pause Menu:
+//! Toggle anytime from the ESC Pause Menu (or F2):
 //! - Display Mode: Windowed, Borderless Window, or Exclusive Fullscreen
 //! - Monitor: Primary, Current, or any connected display (Monitor 1, Monitor 2, ...)
 //! - Scaling Behavior: Fixed Multiplier, Integer Snap, or Auto Fit

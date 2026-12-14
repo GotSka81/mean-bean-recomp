@@ -67,11 +67,6 @@ const BTN_H: i32 = 20;
 const BTN_START_Y: i32 = PANEL.y + 40;
 const BTN_STEP_Y: i32 = 26;
 
-/// Clickable bottom bar drawn while on the ROM's Main Menu or Options screen so the player
-/// can open Video Output Options directly from the in-game menu.
-pub const IN_GAME_VIDEO_BAR: Rect = Rect { x: 10, y: 205, w: 148, h: 15 };
-pub const IN_GAME_MENU_BAR: Rect = Rect { x: 164, y: 205, w: 146, h: 15 };
-
 #[derive(Resource)]
 pub struct PauseMenu {
     pub open: bool,
@@ -230,7 +225,7 @@ impl PauseMenu {
             let sub = if pad_count > 0 {
                 format!("CONTROLLERS DETECTED: {pad_count}")
             } else {
-                "ESC: RESUME  F2: VIDEO".to_string()
+                "ESC: RESUME".to_string()
             };
             c.text_centered(cx, PANEL.y + 27, &sub, overlay::GREY, 1);
         }
@@ -270,31 +265,6 @@ impl PauseMenu {
     }
 }
 
-/// Draws the unobtrusive in-game menu bar at the bottom of the ROM's Main Menu and Options
-/// screen so players can jump straight into Video Output Options or the Pause Menu.
-pub fn draw_in_game_menu_bar(picture: &mut [u8]) {
-    let mut c = Canvas(picture);
-    c.fill(IN_GAME_VIDEO_BAR, [0x10, 0x18, 0x40]);
-    c.frame(IN_GAME_VIDEO_BAR, overlay::BORDER);
-    c.text_centered(
-        IN_GAME_VIDEO_BAR.x + IN_GAME_VIDEO_BAR.w / 2,
-        IN_GAME_VIDEO_BAR.y + 4,
-        "[F2] VIDEO OPTIONS",
-        overlay::YELLOW,
-        1,
-    );
-
-    c.fill(IN_GAME_MENU_BAR, [0x10, 0x18, 0x40]);
-    c.frame(IN_GAME_MENU_BAR, overlay::BORDER);
-    c.text_centered(
-        IN_GAME_MENU_BAR.x + IN_GAME_MENU_BAR.w / 2,
-        IN_GAME_MENU_BAR.y + 4,
-        "[ESC] PAUSE / SAVE",
-        overlay::WHITE,
-        1,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +288,5 @@ mod tests {
 
         let mut px = vec![0u8; render::WIDTH * render::HEIGHT * 4];
         menu.draw(&mut px, 1);
-        draw_in_game_menu_bar(&mut px);
     }
 }
