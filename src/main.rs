@@ -1,44 +1,64 @@
-//! Dr. Robotnik's Mean Bean Machine, recompiled: the game from power-on (Sega logo,
-//! title, menus, scenario mode) on the ported engine, with everything read from your own
-//! ROM.
+//! Dr. Robotnik's Mean Bean Machine — Bevy front end: a window, keyboard/gamepad pads,
+//! dynamic resolution scaling, display modes, CRT scanlines, texture filtering, and sound.
 //!
-//! Usage: `bean-machine [path to the ROM]` (or set `MBM_ROM`). Without either, it uses
-//! the ROM from the last run, or asks for it on a screen of its own
-//! ([`bean_machine::locate`]) and remembers it from then on. Arrows move, Z/X/C are
-//! A/B/C (turn), Enter is Start: player 1's pad (no keys play player 2's). Esc quits. The sound is the ROM's own driver, ported;
-//! `MBM_MUTE=1` silences it. `MBM_CONSOLE=jp` / `eu` plays it on a Japanese / European
-//! console (this US cartridge's region lockout).
+//! Run with a path to your US ROM (`bean-machine path/to/rom.bin`), set `MBM_ROM`, or run
+//! with neither and drop the file onto the window (its path is remembered for next time).
 //!
-//! Not in the ROM: NETWORK on the main menu plays 1P vs 2P with someone on another
-//! machine (see [`bean_machine::netplay`] and [`bean_machine::netmenu`]). One player
-//! hosts, the other types the host's address and connects; both press START in the lobby
-//! and the match starts. Our own buttons count straight away, as offline: the other
-//! player's are guessed until they arrive (see [`bean_machine::rollback`]). From the command line:
-//!   `bean-machine [ROM] --host [PORT]` hosts straight away (port 7845 unless given);
-//!   `bean-machine [ROM] --join IP[:PORT]` joins straight away;
-//!   `--delay FRAMES` sets the host's input delay (3 unless given).
+//! Keyboard P1: arrows, Z/X/C (A/B/C), Enter (Start). Keyboard P2: WASD, J/K/L, RShift.
+//! Controllers: plug in up to 2 gamepads (D-pad or left stick, face/shoulder buttons).
+//!
+//! Fork CLI options:
+//!   --display-mode MODE  `windowed`, `borderless`, or `exclusive`
+//!   --scale N            scale multiplier (`1`..`6`), or `auto` / `integer`
+//!   --aspect MODE        `square` (10:7), `4:3` (CRT DAR), or `stretch`
+//!   --filter MODE        `nearest` (sharp pixels) or `linear`
+//!   --scanlines MODE     `off`, `subtle`, or `medium` CRT scanline mask
+//!   --deadzone FLOAT     left analog stick deadzone (`0.10`..`0.85`)
+//!   --pad-layout NAME    `modern`, `genesis`, or `shoulders`
+//!
+//! Fork runtime hotkeys:
+//!   F2                   open / close in-game Video Output Options menu
+//!   F11 / Alt+Enter      cycle Display Mode (Windowed -> Borderless -> Exclusive)
+//!   F5                   cycle aspect ratio (Square -> CRT 4:3 -> Stretch)
+//!   F6                   toggle integer pixel scaling
+//!   F7                   toggle Nearest / Linear texture filter
+//!   F8                   cycle CRT scanlines (Off -> Subtle -> Medium)
+//!   [ / ]                step resolution scale multiplier down / up (1x..6x)
+//!   F9                   save raw 320x224 PPM capture
+//!
+//! `MBM_MUTE=1` silences audio. `MBM_CONSOLE=jp` / `eu` selects Japanese / European
+//! console region. `--host [PORT]`, `--join IP[:PORT]`, and `--delay FRAMES` start netplay.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+use bean_machine::config;
 use bean_machine::game::{Game, Status};
+use bean_machine::input::{
+    GamepadLayout, InputConfig, gamepad_menu_inputs, gamepad_video_menu_inputs, read_pads,
+};
 use bean_machine::locate::{self, Locate};
 use bean_machine::netmenu::{Action, Input, NetMenu, Screen};
 use bean_machine::netplay::{self, Session, State};
 use bean_machine::rollback::{self, Rollback};
 use bean_machine::sound::Cue;
-use bevy::audio::AddAudioSource;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-use bean_machine::{pad, render, rom};
+use bean_machine::video::{
+    AspectMode, DisplayMode, FilterMode, ScaleMode, ScanlineMode, ScanlineSprite, ScreenSprite,
+    VideoConfig, ViewportRect, build_scanline_image, sync_viewport, sync_window_mode,
+    video_hotkeys, window_to_vdp,
+};
+use bean_machine::videomenu::{VideoMenu, VideoMenuAction, VideoMenuInput};
+use bean_machine::{render, rom};
 use bevy::asset::RenderAssetUsages;
+use bevy::audio::AddAudioSource;
 use bevy::image::ImageSampler;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
-use bevy::window::FileDragAndDrop;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::window::FileDragAndDrop;
 
-const SCALE: f32 = 3.0;
 /// The random seed as the boot code leaves it (the game draws from it every frame, so
 /// what follows depends on when buttons are pressed, as on the console).
 const BOOT_SEED: u32 = 0x7FE7_B46A;
@@ -90,6 +110,13 @@ struct Args {
     host: Option<u16>,
     join: Option<String>,
     delay: Option<u8>,
+    display_mode: Option<DisplayMode>,
+    scale_mode: Option<ScaleMode>,
+    aspect_mode: Option<AspectMode>,
+    filter_mode: Option<FilterMode>,
+    scanlines: Option<ScanlineMode>,
+    deadzone: Option<f32>,
+    pad_layout: Option<GamepadLayout>,
 }
 
 fn args() -> Result<Args, String> {
@@ -106,6 +133,69 @@ fn args() -> Result<Args, String> {
                 let d = it.next().and_then(|d| d.parse().ok()).filter(|&d| d <= netplay::MAX_DELAY);
                 out.delay = Some(d.ok_or(format!("--delay needs a number of frames, 0 to {}", netplay::MAX_DELAY))?);
             }
+            "--display-mode" => {
+                let v = it.next().ok_or("--display-mode needs windowed, borderless, or exclusive")?;
+                out.display_mode = Some(match v.as_str() {
+                    "windowed" => DisplayMode::Windowed,
+                    "borderless" => DisplayMode::Borderless,
+                    "exclusive" | "fullscreen" => DisplayMode::Exclusive,
+                    _ => return Err(format!("unknown --display-mode {v}")),
+                });
+            }
+            "--scale" => {
+                let v = it.next().ok_or("--scale needs auto, integer, or 1..6")?;
+                out.scale_mode = Some(match v.as_str() {
+                    "auto" => ScaleMode::AutoFit,
+                    "integer" => ScaleMode::Integer,
+                    n => ScaleMode::Fixed(
+                        n.parse::<u32>()
+                            .ok()
+                            .filter(|&x| (1..=6).contains(&x))
+                            .ok_or("--scale must be auto, integer, or 1..6")?,
+                    ),
+                });
+            }
+            "--integer" => out.scale_mode = Some(ScaleMode::Integer),
+            "--aspect" => {
+                let v = it.next().ok_or("--aspect needs square, 4:3, or stretch")?;
+                out.aspect_mode = Some(match v.as_str() {
+                    "square" => AspectMode::Square,
+                    "4:3" | "crt" => AspectMode::Crt4x3,
+                    "stretch" => AspectMode::Stretch,
+                    _ => return Err(format!("unknown --aspect {v}")),
+                });
+            }
+            "--filter" => {
+                let v = it.next().ok_or("--filter needs nearest or linear")?;
+                out.filter_mode = Some(match v.as_str() {
+                    "nearest" => FilterMode::Nearest,
+                    "linear" => FilterMode::Linear,
+                    _ => return Err(format!("unknown --filter {v}")),
+                });
+            }
+            "--scanlines" => {
+                let v = it.next().ok_or("--scanlines needs off, subtle, or medium")?;
+                out.scanlines = Some(match v.as_str() {
+                    "off" => ScanlineMode::Off,
+                    "subtle" | "low" => ScanlineMode::Subtle,
+                    "medium" | "med" => ScanlineMode::Medium,
+                    _ => return Err(format!("unknown --scanlines {v}")),
+                });
+            }
+            "--deadzone" => {
+                let v = it.next().ok_or("--deadzone needs a float 0.10..0.85")?;
+                let dz: f32 = v.parse().map_err(|_| "--deadzone must be a float")?;
+                out.deadzone = Some(dz.clamp(0.10, 0.85));
+            }
+            "--pad-layout" => {
+                let v = it.next().ok_or("--pad-layout needs modern, genesis, or shoulders")?;
+                out.pad_layout = Some(match v.as_str() {
+                    "modern" => GamepadLayout::Modern,
+                    "genesis" => GamepadLayout::Genesis,
+                    "shoulders" => GamepadLayout::Shoulders,
+                    _ => return Err(format!("unknown --pad-layout {v}")),
+                });
+            }
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => out.rom = Some(PathBuf::from(a)),
         }
@@ -114,6 +204,34 @@ fn args() -> Result<Args, String> {
         return Err("--host or --join, not both".into());
     }
     Ok(out)
+}
+
+fn apply_cli_overrides(args: &Args, video: &mut VideoConfig, input: &mut InputConfig) {
+    if let Some(dm) = args.display_mode {
+        video.display_mode = dm;
+    }
+    if let Some(m) = args.scale_mode {
+        video.scale_mode = m;
+        if let ScaleMode::Fixed(n) = m {
+            video.scale_multiplier = n;
+        }
+    }
+    if let Some(a) = args.aspect_mode {
+        video.aspect_mode = a;
+    }
+    if let Some(f) = args.filter_mode {
+        video.filter_mode = f;
+    }
+    if let Some(sl) = args.scanlines {
+        video.scanlines = sl;
+    }
+    if let Some(dz) = args.deadzone {
+        input.deadzone = dz;
+    }
+    if let Some(layout) = args.pad_layout {
+        input.layout = layout;
+        input.custom_map = layout.map();
+    }
 }
 
 /// Where to look for the ROM: the command line, `MBM_ROM`, the last run's, then (for
@@ -136,6 +254,11 @@ struct Start(Option<Action>);
 
 fn main() {
     let args = args().unwrap_or_else(|e| fail(e));
+    let (mut video_cfg, mut input_cfg) = config::load();
+    apply_cli_overrides(&args, &mut video_cfg, &mut input_cfg);
+    let (init_w, init_h) = video_cfg.windowed_size();
+    let init_mode = video_cfg.display_mode.to_window_mode();
+
     // Without a ROM that works, the ROM screen comes up first.
     let path = rom_path(&args);
     let finding = match path.as_deref().map(|p| (p, rom::install_from(p))) {
@@ -158,21 +281,28 @@ fn main() {
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: TITLE.into(),
-                resolution: ((render::WIDTH as f32 * SCALE) as u32, (render::HEIGHT as f32 * SCALE) as u32).into(),
+                resolution: (init_w, init_h).into(),
+                mode: init_mode,
+                resizable: true,
                 ..default()
             }),
             ..default()
         }))
         .insert_resource(ClearColor(Color::BLACK))
         .insert_resource(Time::<Fixed>::from_hz(60.0))
+        .insert_resource(video_cfg)
+        .insert_resource(input_cfg)
+        .insert_resource(VideoMenu::new())
+        .insert_resource(ViewportRect::default())
         .insert_resource(Settings { port: args.host.unwrap_or(netplay::DEFAULT_PORT), delay: args.delay.unwrap_or(netplay::DEFAULT_DELAY) })
         .insert_resource(Start(start))
         .insert_resource(Glitch { log: std::env::var_os("MBM_GLITCH_LOG").is_some(), last: vec![], shots: 0 })
         .add_audio_source::<Speaker>()
         .add_systems(Startup, setup)
         .add_systems(FixedUpdate, step.run_if(resource_exists::<Front>))
-        .add_systems(Update, (ui, show).chain().run_if(resource_exists::<Front>))
-        .add_systems(Update, find_rom.run_if(resource_exists::<Finding>))
+        .add_systems(Update, (video_hotkeys, video_menu_ui, sync_window_mode, sync_viewport).chain())
+        .add_systems(Update, (ui, show).chain().after(sync_viewport).run_if(resource_exists::<Front>))
+        .add_systems(Update, find_rom.after(sync_viewport).run_if(resource_exists::<Finding>))
         .run();
 }
 
@@ -182,11 +312,14 @@ struct Settings {
     delay: u8,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut speakers: ResMut<Assets<Speaker>>,
     settings: Res<Settings>,
+    video: Res<VideoConfig>,
+    viewport: Res<ViewportRect>,
     mut start: ResMut<Start>,
     finding: Option<Res<Finding>>,
 ) {
@@ -200,14 +333,31 @@ fn setup(
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
-    image.sampler = ImageSampler::nearest();
+    image.sampler = match video.filter_mode {
+        FilterMode::Nearest => ImageSampler::nearest(),
+        FilterMode::Linear => ImageSampler::linear(),
+    };
     let screen = images.add(image);
+    let scanline_tex = images.add(build_scanline_image(video.scanlines));
     commands.spawn(Camera2d);
-    commands.spawn(Sprite {
-        image: screen.clone(),
-        custom_size: Some(Vec2::new(render::WIDTH as f32 * SCALE, render::HEIGHT as f32 * SCALE)),
-        ..default()
-    });
+    commands.spawn((
+        ScreenSprite,
+        Sprite {
+            image: screen.clone(),
+            custom_size: Some(Vec2::new(viewport.width, viewport.height)),
+            ..default()
+        },
+    ));
+    commands.spawn((
+        ScanlineSprite,
+        Sprite {
+            image: scanline_tex,
+            custom_size: Some(Vec2::new(viewport.width, viewport.height)),
+            ..default()
+        },
+        Transform::from_xyz(0.0, 0.0, 1.0),
+        if video.scanlines == ScanlineMode::Off { Visibility::Hidden } else { Visibility::Visible },
+    ));
     let output = Output { screen, buffer };
     if finding.is_none() {
         commands.insert_resource(begin(&output, &settings, &mut start));
@@ -275,6 +425,63 @@ impl Finding {
     }
 }
 
+/// Bevy Update system routing F2, keyboard arrows, gamepad D-pad, and VDP clicks to `VideoMenu`.
+#[allow(clippy::too_many_arguments)]
+fn video_menu_ui(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    gamepads: Query<(Entity, &Gamepad)>,
+    viewport: Res<ViewportRect>,
+    mut video_cfg: ResMut<VideoConfig>,
+    input_cfg: Res<InputConfig>,
+    mut video_menu: ResMut<VideoMenu>,
+) {
+    video_menu.tick();
+    if keys.just_pressed(KeyCode::F2) {
+        video_menu.toggle();
+        return;
+    }
+    if !video_menu.open {
+        return;
+    }
+
+    let mut events = gamepad_video_menu_inputs(&gamepads, &input_cfg);
+    if keys.just_pressed(KeyCode::ArrowUp) {
+        events.push(VideoMenuInput::Up);
+    }
+    if keys.just_pressed(KeyCode::ArrowDown) {
+        events.push(VideoMenuInput::Down);
+    }
+    if keys.just_pressed(KeyCode::ArrowLeft) {
+        events.push(VideoMenuInput::Left);
+    }
+    if keys.just_pressed(KeyCode::ArrowRight) {
+        events.push(VideoMenuInput::Right);
+    }
+    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+        events.push(VideoMenuInput::Confirm);
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        events.push(VideoMenuInput::Back);
+    }
+    if mouse.just_pressed(MouseButton::Left)
+        && let Ok(w) = windows.single()
+        && let Some(at) = w.cursor_position()
+        && let Some((x, y)) = window_to_vdp(at, &viewport)
+    {
+        events.push(VideoMenuInput::Click(x, y));
+    }
+
+    for ev in events {
+        if let Some(VideoMenuAction::ApplyAndSave) = video_menu.input(ev, &mut video_cfg)
+            && let Err(e) = config::save(&video_cfg, &input_cfg)
+        {
+            eprintln!("couldn't save settings.cfg: {e}");
+        }
+    }
+}
+
 /// The ROM screen: keys, clicks, dropped files and the file picker, until a ROM works;
 /// then the game starts (and the ROM's path is saved).
 #[allow(clippy::too_many_arguments)]
@@ -284,6 +491,11 @@ fn find_rom(
     mut drops: MessageReader<FileDragAndDrop>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
+    gamepads: Query<(Entity, &Gamepad)>,
+    viewport: Res<ViewportRect>,
+    video_cfg: Res<VideoConfig>,
+    input_cfg: Res<InputConfig>,
+    video_menu: Res<VideoMenu>,
     mut finding: ResMut<Finding>,
     output: Res<Output>,
     settings: Res<Settings>,
@@ -306,8 +518,12 @@ fn find_rom(
             actions.push(finding.screen.dropped(path_buf));
         }
     }
-    for input in inputs(typed, &mouse, &windows) {
-        actions.extend(finding.screen.input(input));
+    if !video_menu.open && !video_menu.just_closed {
+        let mut evs = inputs(typed, &mouse, &windows, &viewport);
+        evs.extend(gamepad_menu_inputs(&gamepads, &input_cfg));
+        for input in evs {
+            actions.extend(finding.screen.input(input));
+        }
     }
     for action in actions {
         match action {
@@ -344,30 +560,28 @@ fn find_rom(
     if let Some(mut image) = images.get_mut(&output.screen) {
         let mut picture = vec![0; render::WIDTH * render::HEIGHT * 4];
         finding.screen.draw(&mut picture, finding.ticks);
+        if video_menu.open {
+            video_menu.draw(&mut picture, &video_cfg);
+        }
         image.data = Some(picture);
     }
 }
 
-/// The keyboard as player 1's pad (arrows, Z/X/C, Enter). Player 2's pad reads nothing.
-const P1_KEYS: [(KeyCode, u8); 8] = [
-    (KeyCode::ArrowUp, pad::UP),
-    (KeyCode::ArrowDown, pad::DOWN),
-    (KeyCode::ArrowLeft, pad::LEFT),
-    (KeyCode::ArrowRight, pad::RIGHT),
-    (KeyCode::KeyX, pad::B),
-    (KeyCode::KeyC, pad::C),
-    (KeyCode::KeyZ, pad::A),
-    (KeyCode::Enter, pad::START),
-];
-
-fn buttons(keys: &ButtonInput<KeyCode>, map: &[(KeyCode, u8)]) -> u8 {
-    map.iter().filter(|(k, _)| keys.pressed(*k)).fold(0, |acc, (_, b)| acc | b)
-}
-
-fn step(keys: Res<ButtonInput<KeyCode>>, mut front: ResMut<Front>, mut windows: Query<&mut Window>) {
+#[allow(clippy::too_many_arguments)]
+fn step(
+    keys: Res<ButtonInput<KeyCode>>,
+    gamepads: Query<(Entity, &Gamepad)>,
+    input_cfg: Res<InputConfig>,
+    video_menu: Res<VideoMenu>,
+    mut front: ResMut<Front>,
+    mut windows: Query<&mut Window>,
+) {
+    if video_menu.open {
+        return;
+    }
     let front = &mut *front;
     front.ticks += 1;
-    let mut pads = [buttons(&keys, &P1_KEYS), 0];
+    let mut pads = read_pads(&keys, &gamepads, &input_cfg);
     if front.mute {
         front.mute = pads != [0, 0];
         pads = [0, 0];
@@ -589,19 +803,30 @@ fn random_seed() -> u32 {
 }
 
 /// Keys and clicks for the menus (and Esc: back, leave the network game, or quit).
+#[allow(clippy::too_many_arguments)]
 fn ui(
     typed: MessageReader<KeyboardInput>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
+    gamepads: Query<(Entity, &Gamepad)>,
+    viewport: Res<ViewportRect>,
+    input_cfg: Res<InputConfig>,
+    video_menu: Res<VideoMenu>,
     mut front: ResMut<Front>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let inputs = inputs(typed, &mouse, &windows);
+    let mut evs = inputs(typed, &mouse, &windows, &viewport);
+    if video_menu.open || video_menu.just_closed {
+        return;
+    }
     let front = &mut *front;
     if std::mem::take(&mut front.menu_fresh) {
         return;
     }
-    for input in inputs {
+    if front.menu_open {
+        evs.extend(gamepad_menu_inputs(&gamepads, &input_cfg));
+    }
+    for input in evs {
         let playing = front.net.as_ref().is_some_and(|n| *n.session.state() == State::Playing);
         if playing {
             if input == Input::Back
@@ -620,7 +845,12 @@ fn ui(
 }
 
 /// This frame's keys and clicks, as the menus take them.
-fn inputs(mut typed: MessageReader<KeyboardInput>, mouse: &ButtonInput<MouseButton>, windows: &Query<&Window>) -> Vec<Input> {
+fn inputs(
+    mut typed: MessageReader<KeyboardInput>,
+    mouse: &ButtonInput<MouseButton>,
+    windows: &Query<&Window>,
+    viewport: &ViewportRect,
+) -> Vec<Input> {
     let mut inputs = vec![];
     for ev in typed.read().filter(|ev| ev.state == ButtonState::Pressed) {
         let input = match ev.key_code {
@@ -639,11 +869,9 @@ fn inputs(mut typed: MessageReader<KeyboardInput>, mouse: &ButtonInput<MouseButt
     if mouse.just_pressed(MouseButton::Left)
         && let Ok(w) = windows.single()
         && let Some(at) = w.cursor_position()
+        && let Some((x, y)) = window_to_vdp(at, viewport)
     {
-        // The picture sits in the middle of the window, SCALE times its size.
-        let x = (at.x - (w.width() - render::WIDTH as f32 * SCALE) / 2.0) / SCALE;
-        let y = (at.y - (w.height() - render::HEIGHT as f32 * SCALE) / 2.0) / SCALE;
-        inputs.push(Input::Click(x.floor() as i32, y.floor() as i32));
+        inputs.push(Input::Click(x, y));
     }
     inputs
 }
@@ -673,7 +901,14 @@ impl Glitch {
     }
 }
 
-fn show(front: Res<Front>, mut images: ResMut<Assets<Image>>, mut glitch: ResMut<Glitch>, keys: Res<ButtonInput<KeyCode>>) {
+fn show(
+    front: Res<Front>,
+    video_cfg: Res<VideoConfig>,
+    video_menu: Res<VideoMenu>,
+    mut images: ResMut<Assets<Image>>,
+    mut glitch: ResMut<Glitch>,
+    keys: Res<ButtonInput<KeyCode>>,
+) {
     let online = front.net.as_ref().and_then(|n| Some((n, n.shown()?)));
     let game = online.and_then(|(_, o)| o.game.as_ref()).unwrap_or(&front.game);
     let mut picture = game.picture();
@@ -706,6 +941,9 @@ fn show(front: Res<Front>, mut images: ResMut<Assets<Image>>, mut glitch: ResMut
         }
     } else if front.menu_open {
         front.menu.draw(&mut picture, front.ticks);
+    }
+    if video_menu.open {
+        video_menu.draw(&mut picture, &video_cfg);
     }
     if let Some(mut image) = images.get_mut(&front.screen) {
         image.data = Some(picture);
